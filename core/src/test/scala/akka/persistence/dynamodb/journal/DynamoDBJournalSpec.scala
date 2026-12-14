@@ -10,6 +10,7 @@ import java.util.UUID
 import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters.ListHasAsScala
+import scala.jdk.CollectionConverters.MapHasAsJava
 import scala.jdk.FutureConverters.CompletionStageOps
 import scala.util.Random
 
@@ -63,6 +64,7 @@ import software.amazon.awssdk.services.dynamodb.model.AttributeValue
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 import software.amazon.awssdk.services.dynamodb.model.IdempotentParameterMismatchException
 
 object DynamoDBJournalSpec {
@@ -427,9 +429,9 @@ class DynamoDBJournalSpec extends DynamoDBJournalBaseSpec(DynamoDBJournalSpec.co
       val ebpic = instrumentation.probe.expectMessageType[EventsByPersistenceIdCalled]
       ebpic.persistenceId shouldBe pid
       ebpic.correlationId shouldBe ""
-      // effectively running a stream from the last sequeqnceNr written
-      ebpic.fromSequenceNumber shouldBe 5
-      ebpic.toSequenceNumber shouldBe 5
+      // the requested range: the latest event at or below toSequenceNr
+      ebpic.fromSequenceNumber shouldBe -1
+      ebpic.toSequenceNumber shouldBe Long.MaxValue
       val qre = ebpic.probe.expectMessageType[QueryReceivedEvent]
       qre.persistenceId shouldBe pid
       qre.sequenceNumber shouldBe 5
@@ -473,9 +475,40 @@ class DynamoDBJournalSpec extends DynamoDBJournalBaseSpec(DynamoDBJournalSpec.co
 
     "replay nothing when fromSequenceNr is -1 and there are no events" in {
       val pid = nextPersistenceId(entityType).id
+      instrumentation.resetProbe()
       val probe = TestProbe()
       journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(0))
+      // still instrumented, even though nothing was found
+      val ebpic = instrumentation.probe.expectMessageType[EventsByPersistenceIdCalled]
+      ebpic.persistenceId shouldBe pid
+      ebpic.probe.expectNoMessage(30.millis)
+      instrumentation.probe.expectNoMessage(10.millis)
+    }
+
+    "replay only the latest event at or below toSequenceNr when fromSequenceNr is -1, but report the highest seqNr" in {
+      val probe = TestProbe()
+      journal ! ReplayMessages(-1, 3, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(3))
+      probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "replay nothing when fromSequenceNr is -1 and the latest event at or below toSequenceNr is deleted" in {
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(pid, 3, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(3))
+      journal ! ReplayMessages(-1, 3, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+      journal ! ReplayMessages(-1, 2, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "replay nothing but report the highest seqNr when max is 0" in {
+      val probe = TestProbe()
+      journal ! ReplayMessages(-1, Long.MaxValue, 0, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+      journal ! ReplayMessages(1, Long.MaxValue, 0, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
     }
 
     "replay nothing but report the highest seqNr when fromSequenceNr is -1 and the latest event is deleted" in {
@@ -534,6 +567,20 @@ class DynamoDBJournalSpec extends DynamoDBJournalBaseSpec(DynamoDBJournalSpec.co
       journal ! DeleteMessagesTo(pid, 10, probe.ref)
       probe.expectMsg(DeleteMessagesSuccess(10))
       journal ! ReplayMessages(6, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "replay no events and report the highest seqNr when replaying from a snapshot whose event was deleted" in {
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(pid, 5, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(5))
+      journal ! ReplayMessages(6, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "replay no events and report the highest seqNr when replaying from beyond the highest seqNr" in {
+      val probe = TestProbe()
+      journal ! ReplayMessages(8, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(5))
     }
   }
@@ -668,6 +715,33 @@ class DynamoDBJournalWithTTLForDeletesSpec
       journal ! ReplayMessages(6, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(5))
     }
+
+    "replay nothing for replay-only-last when the latest event was deleted using time-to-live" in {
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(pid, Long.MaxValue, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(Long.MaxValue))
+      // the latest event now has an (immediate) expiry marker, but is still stored
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "replay only the latest event not deleted using time-to-live for replay-only-last" in {
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(pid, 3, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(3))
+
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(5))
+      probe.expectMsg(RecoverySuccess(5))
+
+      journal ! ReplayMessages(-1, 4, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(4))
+      probe.expectMsg(RecoverySuccess(5))
+
+      // expiry marker at 3
+      journal ! ReplayMessages(-1, 3, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(5))
+    }
   }
 }
 
@@ -687,6 +761,53 @@ class DynamoDBJournalWithEventTTLSpec
     forAll(eventItems) { eventItem =>
       eventItem.get(Expiry).value.n.toLong should (be <= expected and be > expected - 10) // within 10s
       eventItem.get(ExpiryMarker) shouldBe None
+    }
+  }
+
+  // as if expired, but not yet removed by DynamoDB
+  private def expireEvents(seqNrs: Long*): Unit = {
+    import akka.persistence.dynamodb.internal.JournalAttributes._
+    val expired = (System.currentTimeMillis / 1000 - 10).toString
+    seqNrs.foreach { seqNr =>
+      val request = UpdateItemRequest.builder
+        .tableName(settings.journalTable)
+        .key(Map(Pid -> AttributeValue.fromS(pid), SeqNr -> AttributeValue.fromN(seqNr.toString)).asJava)
+        .updateExpression(s"SET $Expiry = :expiry")
+        .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(expired)).asJava)
+        .build()
+      Await.result(client.updateItem(request).asScala, 10.seconds)
+    }
+  }
+
+  "A journal with event time-to-live" should {
+    "replay the latest unexpired event for replay-only-last when the latest event has expired" in {
+      expireEvents(5)
+      val probe = TestProbe()
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(4))
+      probe.expectMsg(RecoverySuccess(4))
+
+      // agrees with a full replay
+      journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      (1 to 4).foreach { i =>
+        probe.expectMsg(replayedMessage(i))
+      }
+      probe.expectMsg(RecoverySuccess(4))
+    }
+
+    "replay the latest unexpired event for replay-only-last when several of the latest events have expired" in {
+      expireEvents(4, 5)
+      val probe = TestProbe()
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(3))
+      probe.expectMsg(RecoverySuccess(3))
+    }
+
+    "replay nothing for replay-only-last when all events have expired" in {
+      expireEvents(1L to 5L: _*)
+      val probe = TestProbe()
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(0))
     }
   }
 }

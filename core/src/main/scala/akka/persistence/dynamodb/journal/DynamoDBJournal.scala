@@ -6,7 +6,6 @@ package akka.persistence.dynamodb.journal
 
 import java.time.Instant
 import java.util.concurrent.CompletionException
-import scala.concurrent.ExecutionException
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
@@ -29,7 +28,6 @@ import akka.persistence.dynamodb.InstrumentationProvider
 import akka.persistence.dynamodb.internal.InstantFactory
 import akka.persistence.dynamodb.internal.JournalDao
 import akka.persistence.dynamodb.internal.PubSub
-import akka.persistence.dynamodb.internal.QueryDao
 import akka.persistence.dynamodb.internal.SerializedEventMetadata
 import akka.persistence.dynamodb.internal.SerializedJournalItem
 import akka.persistence.dynamodb.query.scaladsl.DynamoDBReadJournal
@@ -101,7 +99,6 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
 
   private val client = ClientProvider(system).clientFor(sharedConfigPath + ".client")
   private val journalDao = new JournalDao(system, settings, client)
-  private val queryDao = new QueryDao(system, settings, client)
 
   private val query = PersistenceQuery(system).readJournalFor[DynamoDBReadJournal](sharedConfigPath + ".query")
 
@@ -269,7 +266,25 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
     }
 
     pendingWrite.flatMap { _ =>
-      val highestSeqNrAndTimestamp = if (fromSequenceNr >= 0 && toSequenceNr == Long.MaxValue && max == Long.MaxValue) {
+      val highestSeqNrAndTimestamp = if (toSequenceNr <= 0 || max == 0) {
+        // no replay
+        journalDao.readHighestSequenceNrAndTimestamp(persistenceId)
+      } else if (fromSequenceNr == -1) {
+        // replay only the latest event (at or below toSequenceNr), but still report the highest sequence number
+        val highestIfNotLatest =
+          if (toSequenceNr == Long.MaxValue) None
+          else Some(journalDao.readHighestSequenceNrAndTimestamp(persistenceId))
+
+        query
+          .internalLatestEventByPersistenceId(persistenceId, toSequenceNr)
+          .flatMap { latest =>
+            val latestSeqNrAndTimestamp = latest.fold(0L -> Instant.EPOCH) { case (item, context) =>
+              perItem(item, context)
+              item.seqNr -> item.writeTimestamp
+            }
+            highestIfNotLatest.getOrElse(Future.successful(latestSeqNrAndTimestamp))
+          }
+      } else if (fromSequenceNr >= 0 && toSequenceNr == Long.MaxValue && max == Long.MaxValue) {
         // this is the normal case, highest sequence number from last event
         // note that in the case where the last event persisted saved a snapshot (thus recovery will be from 1 + that event's
         // sequenceNr), we actually do need to read from that event but not send it, otherwise we would report a highSeqNr of 0
@@ -291,21 +306,6 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
 
             case _ => fromStream
           }(ExecutionContext.parasitic)
-      } else if (toSequenceNr <= 0 || max == 0) {
-        // no replay
-        journalDao.readHighestSequenceNrAndTimestamp(persistenceId)
-      } else if (fromSequenceNr == -1) {
-        // replay only latest event
-        journalDao
-          .loadEventWithHighestSeqNr(persistenceId, queryDao)
-          .map {
-            case None => 0L -> Instant.EPOCH
-            case Some(item) =>
-              val context = instrumentation.eventsByPersistenceIdCalled(persistenceId, item.seqNr, item.seqNr, "")
-              perItem(item, instrumentation.queryReceivedEvent(persistenceId, item.seqNr, context))
-              item.seqNr -> item.writeTimestamp
-          }
-          .recoverWith { case ee: ExecutionException => Future.failed(ee.getCause) }
       } else {
         // replay to custom sequence number
         val highestSeqNrAndTimestamp = journalDao.readHighestSequenceNrAndTimestamp(persistenceId)

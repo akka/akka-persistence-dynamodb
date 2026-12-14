@@ -9,6 +9,7 @@ import java.time.Instant
 import java.time.{ Duration => JDuration }
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import akka.NotUsed
 import akka.actor.ExtendedActorSystem
@@ -359,6 +360,26 @@ final class DynamoDBReadJournal(system: ExtendedActorSystem, config: Config, cfg
       .map { item =>
         item -> instrumentation.queryReceivedEvent(item.persistenceId, item.seqNr, context)
       }
+  }
+
+  /**
+   * INTERNAL API: Used by journal replay of only the latest event (fromSequenceNr = -1)
+   */
+  @InternalApi private[dynamodb] def internalLatestEventByPersistenceId(
+      persistenceId: String,
+      toSequenceNr: Long): Future[Option[(SerializedJournalItem, AnyRef)]] = {
+    val correlationId = QueryCorrelationId.get()
+    val correlationIdText = CorrelationId.toLogText(correlationId)
+    log.debug("[{}] latest event by persistenceId to seqNr [{}]{}", persistenceId, toSequenceNr, correlationIdText)
+
+    val context =
+      instrumentation.eventsByPersistenceIdCalled(persistenceId, -1, toSequenceNr, correlationId.getOrElse(""))
+
+    queryDao
+      .latestEventByPersistenceId(persistenceId, toSequenceNr)
+      .map(_.map { item =>
+        item -> instrumentation.queryReceivedEvent(item.persistenceId, item.seqNr, context)
+      })(ExecutionContext.parasitic)
   }
 
   override def currentEventsByPersistenceIdTyped[Event](
