@@ -809,6 +809,31 @@ class DynamoDBJournalWithEventTTLSpec
       journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(0))
     }
+
+    "report the latest unexpired seqNr as the highest when the latest event has expired" in {
+      expireEvents(5)
+      val probe = TestProbe()
+
+      // replay-only-last below the highest
+      journal ! ReplayMessages(-1, 3, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(3))
+      probe.expectMsg(RecoverySuccess(4))
+
+      // no replay
+      journal ! ReplayMessages(1, Long.MaxValue, 0, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(4))
+
+      // replay of a range
+      journal ! ReplayMessages(1, 3, Long.MaxValue, pid, probe.ref)
+      (1 to 3).foreach { i =>
+        probe.expectMsg(replayedMessage(i))
+      }
+      probe.expectMsg(RecoverySuccess(4))
+
+      // replay from beyond the highest (e.g. from a snapshot)
+      journal ! ReplayMessages(6, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(RecoverySuccess(4))
+    }
   }
 }
 

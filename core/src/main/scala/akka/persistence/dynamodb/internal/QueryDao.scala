@@ -135,52 +135,18 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
     val checkExpiry = settings.timeToLiveSettings.eventSourcedEntities.get(entityType).checkExpiry
     val now = if (checkExpiry) System.currentTimeMillis / 1000 else 0
 
-    def hasExpired(item: JMap[String, AttributeValue]): Boolean =
-      checkExpiry && item.containsKey(Expiry) && item.get(Expiry).n.toLong <= now
-
     val attributeValues =
       Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSequenceNr.toString))
 
-    // Not filtering expired events here: DynamoDB applies the limit before the filter, so if the latest item has
-    // expired (but hasn't been removed yet), a filtered query would find nothing, even if earlier items haven't expired.
-    val latestRequest = QueryRequest.builder
+    val request = QueryRequest.builder
       .tableName(settings.journalTable)
       .consistentRead(true)
       .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
       .expressionAttributeValues(attributeValues.asJava)
       .scanIndexForward(false) // get last item
-      .limit(1)
       .build()
 
-    // Only needed if the latest item has expired: continue backwards, filtering expired items
-    def latestUnexpired(startKey: JMap[String, AttributeValue]): Future[Option[JMap[String, AttributeValue]]] = {
-      val request = latestRequest.toBuilder
-        .exclusiveStartKey(startKey)
-        .expressionAttributeValues((attributeValues + (":now" -> AttributeValue.fromN(now.toString))).asJava)
-        .filterExpression(s"attribute_not_exists($Expiry) OR $Expiry > :now")
-        .limit(settings.querySettings.bufferSize)
-        .build()
-
-      client.query(request).asScala.flatMap { response =>
-        response.items().asScala.headOption match {
-          case None if !response.lastEvaluatedKey.isEmpty => latestUnexpired(response.lastEvaluatedKey)
-          case latest                                     => Future.successful(latest)
-        }
-      }
-    }
-
-    client
-      .query(latestRequest)
-      .asScala
-      .flatMap { response =>
-        response.items().asScala.headOption match {
-          case Some(item) if hasExpired(item) =>
-            if (response.lastEvaluatedKey.isEmpty) Future.successful(None)
-            else latestUnexpired(response.lastEvaluatedKey)
-
-          case latest => Future.successful(latest)
-        }
-      }
+    FirstUnexpiredItem(client, request, attributeValues, checkExpiry, now, settings.querySettings.bufferSize)
       .flatMap {
         case Some(item) =>
           followBreadcrumb(itemFromJournal(persistenceId, item, includeDeleted = true, checkExpiry, now))
