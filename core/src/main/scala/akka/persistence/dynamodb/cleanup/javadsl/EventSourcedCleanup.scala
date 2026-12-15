@@ -383,6 +383,11 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
    *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Until
+   * then, an entity started with this persistence id after the expiry time can recover to the wrong state from the
+   * events without expiry.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -400,6 +405,11 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
 
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
+   *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Until
+   * then, an entity started with this persistence id after the expiry time can recover to the wrong state from the
+   * events without expiry.
    *
    * @param persistenceId
    *   the persistence id to delete for

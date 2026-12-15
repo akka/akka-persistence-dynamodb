@@ -1697,6 +1697,90 @@ class EventSourcedCleanupSpec
       seqNrProbe.expectMessage(n.toLong) // not expired yet
     }
 
+    "keep all data when setExpiryForAllEventsAndSnapshot fails to set the snapshot expiry" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val expiryTimestamp = Instant.now().minusSeconds(1) // already expired
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-snapshot-table.cleanup")
+      failingCleanup
+        .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = true, expiryTimestamp)
+        .failed
+        .futureValue
+
+      val eventItems = getEventItemsFor(pid)
+      eventItems.size shouldBe 10
+      forAll(eventItems) { eventItem =>
+        eventItem.get(Expiry) shouldBe None
+        eventItem.get(ExpiryMarker) shouldBe None
+      }
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = true, expiryTimestamp).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(0L)
+    }
+
+    "set the snapshot expiry before the event expiry in setExpiryForAllEventsAndSnapshot" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val expiryTimestamp = Instant.now().minusSeconds(1) // already expired
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      failingCleanup
+        .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp)
+        .failed
+        .futureValue
+
+      val snapshotItem = getSnapshotItemFor(pid).value
+      snapshotItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
+
+      val eventItems = getEventItemsFor(pid)
+      eventItems.size shouldBe 10
+      forAll(eventItems) { eventItem =>
+        eventItem.get(Expiry) shouldBe None
+        eventItem.get(ExpiryMarker) shouldBe None
+      }
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      // the snapshot has expired, so the state comes from replaying all events
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+    }
+
     "set expiry for all events and snapshots for multiple persistence ids" in {
       import akka.persistence.dynamodb.internal.JournalAttributes._
 
