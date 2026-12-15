@@ -18,6 +18,7 @@ import scala.util.control.NonFatal
 
 import akka.NotUsed
 import akka.actor.ExtendedActorSystem
+import akka.annotation.ApiMayChange
 import akka.persistence.Persistence
 import akka.persistence.multijournal.query.internal.MergeHotWithCoolerStage
 import akka.persistence.multijournal.MultiJournalMetadata
@@ -42,10 +43,32 @@ import akka.stream.scaladsl.Source
 import com.typesafe.config.Config
 import org.slf4j.LoggerFactory
 
+@ApiMayChange
 object MultiJournalReadJournal {
+
+  /** The default configuration path of the multi-journal read journal */
   val Identifier = "akka.persistence.multi-journal.query"
 }
 
+/**
+ * Scala API: the read journal of the multi-journal plugin, which combines the read journals of several underlying
+ * journals into one logical read journal.
+ *
+ * The underlying read journals are configured under `read-journals`, with the same keys as the `journals` of the
+ * multi-journal plugin. Events are merged across them: `currentEventsBySlices` and `eventsBySlices` in timestamp order
+ * per slice, and `currentEventsByPersistenceIdTyped` in sequence number order. Multi-journal metadata is removed from
+ * the envelopes.
+ *
+ * Every underlying read journal must support a query for it to be supported here.
+ *
+ * Obtain it with
+ * {{{
+ * PersistenceQuery(system).readJournalFor[MultiJournalReadJournal](MultiJournalReadJournal.Identifier)
+ * }}}
+ *
+ * This plugin is experimental: its API and configuration may change.
+ */
+@ApiMayChange
 final class MultiJournalReadJournal(system: ExtendedActorSystem, config: Config, cfgPath: String)
     extends ReadJournal
     with CurrentEventsBySliceQuery
@@ -94,11 +117,86 @@ final class MultiJournalReadJournal(system: ExtendedActorSystem, config: Config,
     try { getReadJournals() }
     catch { case NonFatal(ex) => log.error("Could not start read journal for multi-journal plugin"); throw ex }
 
-  val journalRange = {
+  private val journalRange = {
     val (min, max) = readJournals.keys.foldLeft(Int.MaxValue -> -1) { case ((min, max), id) =>
       (min.min(id), max.max(id))
     }
     min to max
+  }
+
+  checkReadJournalsMatchJournals()
+
+  /**
+   * The read journals must read the same tables as the journals of the multi-journal plugin, key by key: a mismatch
+   * makes queries silently miss events. This can't be verified in general, so it only warns.
+   */
+  private def checkReadJournalsMatchJournals(): Unit = {
+    val overallConfig = system.settings.config
+    val journalPluginPath = cfgPath.lastIndexOf('.') match {
+      case i if i > 0 => Some(cfgPath.substring(0, i))
+      case _          => None
+    }
+    val journalsPath = journalPluginPath.map(_ + ".journals").filter(overallConfig.hasPath)
+    val readJournalPaths = readJournals.keysIterator.map(id => id -> config.getString(s"read-journals.$id")).toMap
+
+    journalsPath match {
+      case None =>
+        log.warn(
+          "Could not find the journals of the multi-journal plugin for read journal [{}] (expected them at [{}]), " +
+          "so its read-journals cannot be checked against them. The read-journals MUST have the same keys as the " +
+          "journals, each reading the events of the journal with that key, or queries WILL MISS EVENTS.",
+          cfgPath,
+          journalPluginPath.fold("<parent of the read journal>")(_ + ".journals"))
+
+      case Some(path) =>
+        val journalsConfig = overallConfig.getConfig(path)
+        val journalPaths =
+          journalsConfig.root.keySet.asScala.iterator.flatMap { key =>
+            key.toIntOption.map(id => id -> journalsConfig.getString(key))
+          }.toMap
+
+        val problems =
+          (journalPaths.keySet ++ readJournalPaths.keySet).toSeq.sorted.flatMap { id =>
+            (journalPaths.get(id), readJournalPaths.get(id)) match {
+              case (Some(journal), None) => Some(s"journal [$id] ($journal) has no read-journal")
+              case (None, Some(readJournal)) =>
+                Some(s"read-journal [$id] ($readJournal) has no journal")
+              case (Some(journal), Some(readJournal)) if !sameEvents(journal, readJournal) =>
+                Some(
+                  s"read-journal [$id] ($readJournal) does not appear to read the events of journal [$id] ($journal)")
+              case _ => None
+            }
+          }
+
+        if (problems.nonEmpty)
+          log.warn(
+            "The read-journals of read journal [{}] do not match the journals at [{}]: {}. Queries through this read " +
+            "journal WILL MISS EVENTS or return events from the wrong journal. The read-journals MUST have the same " +
+            "keys as the journals, each reading the events of the journal with that key.",
+            cfgPath,
+            path,
+            problems.mkString("; "))
+    }
+  }
+
+  /**
+   * Whether a read journal reads the events of a journal: true when they are configured under the same plugin (as
+   * `<plugin>.journal` and `<plugin>.query` are for the DynamoDB plugin), or their plugins configure the same table.
+   */
+  private def sameEvents(journalPath: String, readJournalPath: String): Boolean = {
+    def pluginPath(path: String): String = path.lastIndexOf('.') match {
+      case i if i > 0 => path.substring(0, i)
+      case _          => path
+    }
+    def table(path: String): Option[String] = {
+      val tablePath = s"${pluginPath(path)}.journal.table"
+      if (system.settings.config.hasPath(tablePath)) Some(system.settings.config.getString(tablePath)) else None
+    }
+
+    pluginPath(journalPath) == pluginPath(readJournalPath) || {
+      val journalTable = table(journalPath)
+      journalTable.isDefined && journalTable == table(readJournalPath)
+    }
   }
 
   private val coldJournalBehindCurrentTime = config.getDuration("cold-journal-behind-current-time").toScala

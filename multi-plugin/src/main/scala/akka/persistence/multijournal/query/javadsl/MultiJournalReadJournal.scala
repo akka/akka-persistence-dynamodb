@@ -15,6 +15,7 @@ import scala.jdk.FutureConverters.FutureOps
 import scala.jdk.OptionConverters.RichOption
 
 import akka.NotUsed
+import akka.annotation.ApiMayChange
 import akka.japi.Pair
 import akka.persistence.multijournal.query.scaladsl
 import akka.persistence.query.Offset
@@ -27,10 +28,27 @@ import akka.persistence.query.typed.javadsl.EventsBySliceQuery
 import akka.persistence.query.typed.javadsl.LoadEventQuery
 import akka.stream.javadsl.Source
 
+@ApiMayChange
 object MultiJournalReadJournal {
+
+  /** The default configuration path of the multi-journal read journal */
   val Identifier = akka.persistence.multijournal.query.scaladsl.MultiJournalReadJournal.Identifier
 }
 
+/**
+ * Java API: the read journal of the multi-journal plugin, which combines the read journals of several underlying
+ * journals into one logical read journal. See [[akka.persistence.multijournal.query.scaladsl.MultiJournalReadJournal]]
+ * for what it supports.
+ *
+ * Obtain it with
+ * {{{
+ * PersistenceQuery.get(system)
+ *   .getReadJournalFor(MultiJournalReadJournal.class, MultiJournalReadJournal.Identifier());
+ * }}}
+ *
+ * This plugin is experimental: its API and configuration may change.
+ */
+@ApiMayChange
 final class MultiJournalReadJournal(delegate: scaladsl.MultiJournalReadJournal)
     extends ReadJournal
     with CurrentEventsBySliceQuery

@@ -33,6 +33,13 @@ object PluginLoadSpec {
       .parseString(s"""
       $MJPath.journals.0 = "akka.persistence.multi-journal"""")
       .withFallback(noJournalsConfig)
+
+  // the test journal is only allowed by TestMultiJournal, not by the plugin itself
+  val journalWithTestJournal =
+    ConfigFactory
+      .parseString(s"""$MJPath.journals.0 = "probe-journal"""")
+      .withFallback(TestProbeJournal.config("plugin-load-spec-journal", "probe-journal"))
+      .withFallback(noJournalsConfig)
 }
 
 class PluginLoadSpec extends ScalaTestWithActorTestKit(PluginLoadSpec.noJournalsConfig) with AnyWordSpecLike {
@@ -51,7 +58,8 @@ class PluginLoadSpec extends ScalaTestWithActorTestKit(PluginLoadSpec.noJournals
       "negative-key" -> journalWithNegativeKey,
       "nonexistent-path" -> journalWithNonexistentPath,
       "journal-is-not-a-journal" -> journalWithPathThatsNotAJournal,
-      "unsupported-journal" -> journalWithUnsupportedJournal)
+      "unsupported-journal" -> journalWithUnsupportedJournal,
+      "test-journal" -> journalWithTestJournal)
       .foreach { case (whyBad, badConfig) =>
         s"fail fast if an improper configuration is used: $whyBad" in {
           val sys = ActorSystem(s"${system.name}-$whyBad", badConfig)

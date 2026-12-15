@@ -25,7 +25,7 @@ import org.scalatest.BeforeAndAfterEach
 import org.scalatest.wordspec.AnyWordSpecLike
 
 object ReplaySpec {
-  val Journals = ConfigFactory.empty
+  val Journals = TestMultiJournal.Config
     .withFallback(TestProbeJournal.config("replay-spec-cold-journal", "cold-journal"))
     .withFallback(TestProbeJournal.config("replay-spec-lukewarm-journal", "lukewarm-journal"))
     .withFallback(TestProbeJournal.config("replay-spec-hot-journal", "hot-journal"))

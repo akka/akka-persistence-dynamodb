@@ -47,9 +47,8 @@ import akka.persistence.journal.AsyncWriteJournal
 
 @InternalApi
 private[multijournal] object MultiJournal {
-  // At this point, this plugin only supports being used with DynamoDB, as well as a test implementation
-  val AllowedJournals =
-    Set("akka.persistence.dynamodb.journal.DynamoDBJournal", "akka.persistence.multijournal.TestProbeJournal")
+  // At this point, this plugin only supports being used with DynamoDB
+  val AllowedJournals: Set[String] = Set("akka.persistence.dynamodb.journal.DynamoDBJournal")
 
   private final class PerPidHandle(val ref: ActorRef, var lastAccess: Instant)
 
@@ -675,16 +674,23 @@ private[multijournal] object MultiJournal {
     "Sequence numbers in the journals are inconsistent for this persistence ID") with NoStackTrace
 }
 
-/** INTERNAL API */
-private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
-    extends AsyncWriteJournal
-    with AsyncReplay {
+/**
+ * INTERNAL API
+ *
+ * Not final only so that tests can allow other underlying journals: see [[allowedJournals]].
+ */
+@InternalApi
+private[multijournal] class MultiJournal(config: Config, cfgPath: String) extends AsyncWriteJournal with AsyncReplay {
   import MultiJournal._
 
-  val log = Logging(context.system, classOf[MultiJournal])
+  private val log = Logging(context.system, classOf[MultiJournal])
 
-  val perPidIdleTimeout = config.getDuration("metadata-cache-lifetime").toScala
-  def spawnJournals(): Map[Int, ActorRef] = {
+  /** The classes of the journals this can be used with; overridden in tests */
+  protected def allowedJournals: Set[String] = AllowedJournals
+
+  private val perPidIdleTimeout = config.getDuration("metadata-cache-lifetime").toScala
+
+  private def spawnJournals(): Map[Int, ActorRef] = {
     val cfg = config.getObject("journals")
     val (minJournal, maxJournal) = cfg.keySet.asScala.foldLeft(Int.MaxValue -> -1) {
       case ((minJournalId, maxJournalId), candidate) =>
@@ -713,7 +719,7 @@ private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
       val actor = persistence.journalFor(path)
       val config = persistence.configFor(actor)
       require(
-        AllowedJournals(config.getString("class")),
+        allowedJournals(config.getString("class")),
         s"Journal class [${config.getString("class")}] for key $key (path=$path) is not supported by multi-journal")
 
       key -> actor
@@ -725,13 +731,13 @@ private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
     journals
   }
 
-  val journals =
+  private val journals =
     try { spawnJournals() }
     catch { case NonFatal(ex) => log.error(ex, "Startup failed"); throw ex }
 
   // journals newer than this are the read-only tail: they only receive writes for persistence IDs which already have
   // events in them
-  val defaultWriteJournalId: Int = {
+  private val defaultWriteJournalId: Int = {
     val readOnlyTail = config.getInt("read-only-tail")
     val (minJournalId, maxJournalId) = (journals.keys.min, journals.keys.max)
     require(
@@ -745,7 +751,7 @@ private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
     maxJournalId - readOnlyTail
   }
 
-  val coordinatedShutdown = CoordinatedShutdown(context.system)
+  private val coordinatedShutdown = CoordinatedShutdown(context.system)
 
   override def receivePluginInternal: Receive = {
     case DeferredByDrain(pid, cmd) =>
