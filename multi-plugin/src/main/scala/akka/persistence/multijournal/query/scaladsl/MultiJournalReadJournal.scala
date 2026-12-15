@@ -311,19 +311,17 @@ final class MultiJournalReadJournal(system: ExtendedActorSystem, config: Config,
   override def loadEnvelope[Event](persistenceId: String, sequenceNr: Long): Future[EventEnvelope[Event]] =
     LoadEventQueries match {
       case Right(queries) =>
-        journalRange.reverse.foldLeft(Future.failed[EventEnvelope[Event]](new NoSuchElementException)) {
-          (acc, journalId) =>
-            val query =
-              queries(journalId)
-                .loadEnvelope[Event](persistenceId, sequenceNr)
-
-            acc
-              .recoverWith { case nse: NoSuchElementException =>
-                // not finding an event is somewhat expected, but pass other failures through
-                query
-              }(ExecutionContext.parasitic)
-              .map(_.removeMetadata[MultiJournalMetadata])(ExecutionContext.parasitic)
-        }
+        // Sequential, hottest first: in a projection, loadEnvelope is mostly called for backtracking envelopes,
+        // which only come from the hottest journal's live query, so the first lookup almost always finds the event
+        // without reading every cooler journal
+        journalRange.reverse
+          .foldLeft(Future.failed[EventEnvelope[Event]](new NoSuchElementException)) { (acc, journalId) =>
+            acc.recoverWith { case _: NoSuchElementException =>
+              // not finding an event is somewhat expected, but pass other failures through
+              queries(journalId).loadEnvelope[Event](persistenceId, sequenceNr)
+            }(ExecutionContext.parasitic)
+          }
+          .map(_.removeMetadata[MultiJournalMetadata])(ExecutionContext.parasitic)
 
       case Left(ex) => Future.failed(ex)
     }
