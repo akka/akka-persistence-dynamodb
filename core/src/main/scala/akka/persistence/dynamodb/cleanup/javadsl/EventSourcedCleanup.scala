@@ -161,6 +161,10 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
   /**
    * Delete everything related to one single `persistenceId`. All events and snapshots are deleted.
    *
+   * The snapshot is deleted before the events. When the returned `CompletionStage` fails, events can remain in the
+   * journal. Calling this method again deletes what is left. Until then, an entity started with this persistence id can
+   * recover to the wrong state from the remaining events.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber

@@ -34,8 +34,14 @@ object EventSourcedCleanupSpec {
     akka.persistence.dynamodb.cleanup {
       log-progress-every = 2
     }
+
+    dynamodb-missing-snapshot-table = $${akka.persistence.dynamodb}
+    dynamodb-missing-snapshot-table.snapshot.table = "missing_snapshot"
+    dynamodb-missing-journal-table = $${akka.persistence.dynamodb}
+    dynamodb-missing-journal-table.journal.table = "missing_event_journal"
   """)
     .withFallback(TestConfig.config)
+    .resolve()
 }
 
 class EventSourcedCleanupSpec
@@ -48,6 +54,23 @@ class EventSourcedCleanupSpec
     with LogCapturing {
 
   override def typedSystem: ActorSystem[_] = system
+
+  // events 1 to 10 with a snapshot at event 3
+  private def persistEventsWithSnapshot(pid: String): Unit = {
+    val ackProbe = createTestProbe[Done]()
+    val p = spawn(Behaviors.setup[Persister.Command] { context =>
+      Persister
+        .eventSourcedBehavior(PersistenceId.ofUniqueId(pid), context)
+        .snapshotWhen((_, event, _) => event.toString.contains("snap"))
+    })
+
+    (1 to 10).foreach { n =>
+      p ! Persister.PersistWithAck(if (n == 3) s"$n-snap" else n, ackProbe.ref)
+      ackProbe.expectMessage(Done)
+    }
+
+    testKit.stop(p)
+  }
 
   "EventSourcedCleanup" must {
     "delete all events for one persistenceId" in {
@@ -338,6 +361,64 @@ class EventSourcedCleanupSpec
         p ! Persister.GetSeqNr(seqNrProbe.ref)
         seqNrProbe.expectMessage(0L)
       }
+    }
+
+    "keep all data when deleteAll fails to delete the snapshot" in {
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-snapshot-table.cleanup")
+      failingCleanup.deleteAll(pid, resetSequenceNumber = true).failed.futureValue
+
+      getEventItemsFor(pid).size shouldBe 10
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteAll(pid, resetSequenceNumber = true).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(0L)
+    }
+
+    "delete the snapshot before the events in deleteAll" in {
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      failingCleanup.deleteAll(pid, resetSequenceNumber = false).failed.futureValue
+
+      getSnapshotItemFor(pid) shouldBe None
+      getEventItemsFor(pid).size shouldBe 10
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      // the snapshot is gone, so the state comes from replaying all events
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteAll(pid, resetSequenceNumber = false).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
     }
 
     // TODO: Delete before timestamp operations.
