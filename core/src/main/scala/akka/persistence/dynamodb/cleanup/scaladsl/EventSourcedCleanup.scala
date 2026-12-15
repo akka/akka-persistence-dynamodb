@@ -561,21 +561,22 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
       remaining match {
         case Nil => Future.successful(Done)
         case pid :: tail =>
-          pidOperation(pid).flatMap { _ =>
-            if (n % settings.cleanupSettings.logProgressEvery == 0)
-              log.info("Cleanup {} [{}] of [{}].", operationName, n, size)
-            loop(tail, n + 1)
+          pidOperation(pid).transformWith {
+            case Success(_) =>
+              if (n % settings.cleanupSettings.logProgressEvery == 0)
+                log.info("Cleanup {} [{}] of [{}].", operationName, n, size)
+              loop(tail, n + 1)
+            case Failure(e) =>
+              log.error(s"Cleanup $operationName failed for persistenceId [$pid], [$n] of [$size].", e)
+              Future.failed(e)
           }
       }
     }
 
     val result = loop(persistenceIds.toList, n = 1)
 
-    result.onComplete {
-      case Success(_) =>
-        log.info("Cleanup completed {} of [{}] persistenceId.", operationName, size)
-      case Failure(e) =>
-        log.error(s"Cleanup {$operationName} failed.", e)
+    result.foreach { _ =>
+      log.info("Cleanup completed {} of [{}] persistenceId.", operationName, size)
     }
 
     result

@@ -433,10 +433,15 @@ class EventSourcedCleanupSpec
       persistEventsWithSnapshot(pidB)
 
       val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
-      failingCleanup
-        .deleteAll(Vector(pidA, pidB), resetSequenceNumber = false)
-        .failed
-        .futureValue shouldBe a[ResourceNotFoundException]
+      LoggingTestKit
+        .error(s"Cleanup deleteAll failed for persistenceId [$pidA], [1] of [2].")
+        .withCause[ResourceNotFoundException]
+        .expect {
+          failingCleanup
+            .deleteAll(Vector(pidA, pidB), resetSequenceNumber = false)
+            .failed
+            .futureValue shouldBe a[ResourceNotFoundException]
+        }
 
       // the snapshot step ran for pidA before its event step failed
       getSnapshotItemFor(pidA) shouldBe None
