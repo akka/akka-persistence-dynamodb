@@ -583,6 +583,28 @@ class DynamoDBJournalSpec extends DynamoDBJournalBaseSpec(DynamoDBJournalSpec.co
       journal ! ReplayMessages(8, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(5))
     }
+
+    "not write a tombstone when deleting events for a persistenceId with no events" in {
+      val emptyPid = nextPersistenceId(entityType).id
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(emptyPid, 3, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(3))
+      journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, emptyPid, probe.ref)
+      probe.expectMsg(RecoverySuccess(0))
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, emptyPid, probe.ref)
+      probe.expectMsg(RecoverySuccess(0))
+    }
+
+    "not write a tombstone when deleting to below an earlier delete" in {
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(pid, 4, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(4))
+      journal ! DeleteMessagesTo(pid, 2, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(2))
+      journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, pid, probe.ref)
+      probe.expectMsg(replayedMessage(5))
+      probe.expectMsg(RecoverySuccess(5))
+    }
   }
 }
 
@@ -714,6 +736,17 @@ class DynamoDBJournalWithTTLForDeletesSpec
       probe.expectMsg(DeleteMessagesSuccess(10))
       journal ! ReplayMessages(6, Long.MaxValue, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(5))
+    }
+
+    "not write a tombstone when deleting events for a persistenceId with no events" in {
+      val emptyPid = s"Empty|${UUID.randomUUID()}"
+      val probe = TestProbe()
+      journal ! DeleteMessagesTo(emptyPid, 3, probe.ref)
+      probe.expectMsg(DeleteMessagesSuccess(3))
+      journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, emptyPid, probe.ref)
+      probe.expectMsg(RecoverySuccess(0))
+      journal ! ReplayMessages(-1, Long.MaxValue, Long.MaxValue, emptyPid, probe.ref)
+      probe.expectMsg(RecoverySuccess(0))
     }
 
     "replay nothing for replay-only-last when the latest event was deleted using time-to-live" in {

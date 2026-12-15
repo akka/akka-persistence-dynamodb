@@ -522,7 +522,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       for {
         fromSeqNr <- lowestSequenceNrForDelete
         toSeqNr <- highestSeqNrForDelete
-        _ <- deleteInBatches(fromSeqNr, toSeqNr)
+        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
+        // toSequenceNr have already been deleted
+        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else deleteInBatches(fromSeqNr, toSeqNr)
       } yield ()
 
     result
@@ -612,7 +614,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       for {
         fromSeqNr <- lowestSequenceNr
         toSeqNr <- highestSeqNr
-        _ <- updateInBatches(fromSeqNr, toSeqNr)
+        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
+        // toSequenceNr have already been deleted
+        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else updateInBatches(fromSeqNr, toSeqNr)
       } yield ()
 
     result
