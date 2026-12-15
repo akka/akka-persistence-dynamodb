@@ -61,6 +61,9 @@ private[query] final class MergeHotWithCoolerStage[Event](
       private var refreshAfterProgressAt: Option[Instant] = None
       private var refreshScheduledFor: Option[Instant] = None
       private var emittedOrPendingHighWatermark = Instant.MIN
+      // The initial offset may have come from a hot event, which can be up to hotAheadOfWatermark ahead of cooler
+      // events that were not yet emitted, so the first cooler query backtracks that much further than later ones.
+      private var backtrackMillis = hotAheadOfWatermark.toMillis + consistencyDelay.toMillis
 
       setHandler(out, this)
 
@@ -131,7 +134,9 @@ private[query] final class MergeHotWithCoolerStage[Event](
           if (coolerWatermark.isAfter(offset.timestamp)) TimestampOffset(coolerWatermark, Map.empty)
           else offset
         }
-        coolerSource(backtrack(startFrom)).runWith(coolerIn.sink)(subFusingMaterializer)
+        val backtracked = backtrack(startFrom, backtrackMillis)
+        backtrackMillis = consistencyDelay.toMillis
+        coolerSource(backtracked).runWith(coolerIn.sink)(subFusingMaterializer)
         coolerIn.pull()
       }
 
@@ -216,11 +221,11 @@ private[query] final class MergeHotWithCoolerStage[Event](
           case _ => // duplicate from the backtracking window
         }
 
-      private def backtrack(offset: Option[TimestampOffset]): Option[TimestampOffset] =
+      private def backtrack(offset: Option[TimestampOffset], millis: Long): Option[TimestampOffset] =
         offset.map { current =>
           val backtrackedTimestamp =
-            if (current.timestamp.isBefore(Instant.EPOCH.plusMillis(consistencyDelay.toMillis))) Instant.EPOCH
-            else current.timestamp.minusMillis(consistencyDelay.toMillis)
+            if (current.timestamp.isBefore(Instant.EPOCH.plusMillis(millis))) Instant.EPOCH
+            else current.timestamp.minusMillis(millis)
           TimestampOffset(backtrackedTimestamp, Map.empty)
         }
 

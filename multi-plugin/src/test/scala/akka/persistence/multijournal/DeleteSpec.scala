@@ -12,6 +12,7 @@ import scala.concurrent.duration.DurationInt
 
 import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
+import akka.persistence.AtomicWrite
 import akka.persistence.DeleteMessagesFailure
 import akka.persistence.DeleteMessagesSuccess
 import akka.persistence.JournalProtocol
@@ -154,6 +155,37 @@ class DeleteSpec
       }
       secondProbe.expectMsg(DeleteMessagesSuccess(4))
       getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
+    }
+
+    "run queued writes and deletes in arrival order, merging adjacent deletes" in new Setup(this) {
+      val secondProbe = TestProbe()
+      val thirdProbe = TestProbe()
+      deleteMessages(this, 8)
+      journal ! JournalProtocol.WriteMessages(Seq(AtomicWrite(event(16, Instant.now(), None))), actorProbe.ref, 1)
+      deleteMessages(this, 12, secondProbe)
+      deleteMessages(this, 14, thirdProbe)
+      recoverMetadataFromHot(this)
+
+      coldJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      lukewarmJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      actorProbe.expectMsg(DeleteMessagesSuccess(8))
+
+      hotJournalProbe.asserting[TestProbeJournal.WriteMessages] { write =>
+        write.messages.flatMap(_.payload).map(_.sequenceNr) shouldBe Seq(16L)
+        write.promise.success(Nil)
+      }
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+      actorProbe.expectMsgType[JournalProtocol.WriteMessageSuccess].persistent.sequenceNr shouldBe 16
+
+      // the deletes to 12 and 14 run as one delete to 14
+      Seq(coldJournalProbe, lukewarmJournalProbe, hotJournalProbe).foreach { probe =>
+        probe.asserting[TestProbeJournal.DeleteMessages] { delete =>
+          delete.toSequenceNr shouldBe 14
+          delete.promise.success(())
+        }
+      }
+      secondProbe.expectMsg(DeleteMessagesSuccess(12))
+      thirdProbe.expectMsg(DeleteMessagesSuccess(14))
     }
   }
 }

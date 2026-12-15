@@ -78,7 +78,7 @@ class MergeHotWithCoolerStageSpec extends ScalaTestWithActorTestKit with AnyWord
       repeatedFrom.get().map(_.seen) shouldBe Some(Map.empty)
     }
 
-    "backtrack the initial cooler offset by the consistency delay" in {
+    "backtrack the initial cooler offset by the hot lead plus the consistency delay" in {
       val base = Instant.now()
       val initialOffset = TimestampOffset(base, base, Map("entity|0" -> 10L))
       val queriedFrom = new AtomicReference[Option[TimestampOffset]](None)
@@ -97,8 +97,56 @@ class MergeHotWithCoolerStageSpec extends ScalaTestWithActorTestKit with AnyWord
         .runWith(Sink.ignore)
         .futureValue
 
-      queriedFrom.get().map(_.timestamp) shouldBe Some(base.minusMillis(100))
+      queriedFrom.get().map(_.timestamp) shouldBe Some(base.minusMillis(1100))
       queriedFrom.get().map(_.seen) shouldBe Some(Map.empty)
+    }
+
+    "emit a cooler event older than the restart offset by more than the consistency delay" in {
+      // the stored offset came from a hot event that was emitted ahead of this cooler event
+      val base = Instant.now().minusSeconds(5)
+      val restartOffset = TimestampOffset(base, base, Map("entity|0" -> 10L))
+      val coolerEvent = envelope(3, base.minusMillis(500))
+      val hotEvent = envelope(11, base.plusMillis(10))
+
+      val result = Source
+        .fromGraph(
+          new MergeHotWithCoolerStage(
+            Source.single(hotEvent),
+            offset =>
+              Source(Seq(coolerEvent).filter(e =>
+                offset.forall(o => !e.offset.asInstanceOf[TimestampOffset].timestamp.isBefore(o.timestamp)))),
+            Some(restartOffset),
+            1.second,
+            100.millis))
+        .take(2)
+        .runWith(Sink.seq)
+        .futureValue
+
+      result.map(_.sequenceNr) shouldBe Seq(3L, 11L)
+    }
+
+    "refresh on wall-clock time while the hot journal is idle" in {
+      val coolerQueries = new AtomicInteger
+
+      val (killSwitch, _) = Source
+        .fromGraph(
+          new MergeHotWithCoolerStage[String](
+            Source.maybe[EventEnvelope[String]].mapMaterializedValue(_ => NotUsed),
+            _ => {
+              coolerQueries.incrementAndGet()
+              Source.empty
+            },
+            None,
+            200.millis,
+            50.millis))
+        .viaMat(KillSwitches.single)(Keep.right)
+        .toMat(Sink.ignore)(Keep.both)
+        .run()
+
+      // threshold is 125ms, so 3s is 24 thresholds
+      Thread.sleep(3000)
+      killSwitch.shutdown()
+      coolerQueries.get should be >= 2
     }
 
     "refresh after a cooler query advances its offset" in {

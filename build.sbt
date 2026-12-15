@@ -135,6 +135,8 @@ lazy val s3Fallback = (project in file("s3-fallback-store"))
 
 lazy val multiPlugin = (project in file("multi-plugin"))
   .settings(common)
+  // not published until it has had more testing
+  .settings(dontPublish)
   .settings(name := "akka-persistence-dynamodb-multi-journal", libraryDependencies ++= Dependencies.multiPlugin)
   .dependsOn(core % "test->compile")
   .enablePlugins(AutomateHeaderPlugin)

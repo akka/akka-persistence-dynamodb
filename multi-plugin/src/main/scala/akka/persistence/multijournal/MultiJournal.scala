@@ -115,37 +115,31 @@ private[multijournal] object MultiJournal {
         }
 
       case d @ DeleteMessagesTo(toSequenceNr, donePromise) =>
-        val undoPending = pendingPromises
-        pendingPromises = pendingPromises.incl(donePromise)
-        if (currentAction.isEmpty) startWrite(d)
-        else {
-          pendingWrite match {
-            case None => pendingWrite = Some(d)
-            case Some(_: WriteMessages) =>
-              donePromise.tryFailure(OperationSuperseded)
-              pendingPromises = undoPending
-
+        if (currentAction.isEmpty) {
+          pendingPromises = pendingPromises.incl(donePromise)
+          startWrite(d)
+        } else {
+          // Merge only with a delete at the end of the queue: moving a delete ahead of a queued write could delete
+          // less than requested, since the journals cap a delete at the highest sequence number written so far
+          pendingWrites.lastOption match {
             case Some(DeleteMessagesTo(target, otherDonePromise)) if target >= toSequenceNr =>
               donePromise.completeWith(otherDonePromise.future)
-              pendingPromises = undoPending
 
             case Some(DeleteMessagesTo(_, otherDonePromise)) =>
               otherDonePromise.completeWith(donePromise.future)
-              pendingPromises = pendingPromises.excl(otherDonePromise)
-              pendingWrite = Some(d)
+              pendingPromises = pendingPromises.excl(otherDonePromise).incl(donePromise)
+              pendingWrites = pendingWrites.init :+ d
+
+            case _ =>
+              pendingPromises = pendingPromises.incl(donePromise)
+              pendingWrites = pendingWrites :+ d
           }
         }
 
       case w @ WriteMessages(_, promise) =>
         pendingPromises = pendingPromises.incl(promise)
         if (currentAction.isEmpty) startWrite(w)
-        else {
-          pendingWrite.foreach { pending =>
-            fail(pending.promiseForFailure, OperationSuperseded)
-          }
-
-          pendingWrite = Some(w)
-        }
+        else pendingWrites = pendingWrites :+ w
 
       case ootb =>
         log.info(
@@ -165,16 +159,17 @@ private[multijournal] object MultiJournal {
             waitingForMetadata.foreach(_.trySuccess(metaMap))
           }
 
-          if (pendingReplay.orElse[Any](pendingWrite).nonEmpty) {
+          if (pendingReplay.nonEmpty || pendingWrites.nonEmpty) {
+            // the first of these becomes the current action and the rest are queued again, in the same order
             val stash = createStash()
             stash.prepend(
-              Iterator(pendingReplay, pendingWrite).flatten
+              (pendingReplay.iterator ++ pendingWrites.iterator)
                 .map(m => Envelope(m, ActorRef.noSender, context.system))
                 .toSeq)
             stash.unstashAll()
           }
           pendingReplay = None
-          pendingWrite = None
+          pendingWrites = Vector.empty
           PartialFunction.empty
 
         case Some(action) =>
@@ -202,7 +197,8 @@ private[multijournal] object MultiJournal {
     private var currentAction: Option[CurrentAction] = None
     private val javaIdleTimeout = idleTimeout.toJava
     private var pendingReplay: Option[ReplayMessages] = None
-    private var pendingWrite: Option[WriteOp] = None
+    // writes and deletes, run in arrival order
+    private var pendingWrites: Vector[WriteOp] = Vector.empty
 
     def admissibleMetaMap(m: MultiJournalMetadata, maxAllowed: Int): Map[Int, Long] =
       m.toMap.filter { case (id, _) => id < maxAllowed }
