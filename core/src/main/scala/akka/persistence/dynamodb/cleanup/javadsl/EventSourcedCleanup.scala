@@ -35,7 +35,7 @@ import akka.persistence.dynamodb.cleanup.scaladsl
  *
  * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. If the
  * operation fails for one persistence id, the returned `CompletionStage` fails and the persistence ids after it in the
- * list are not processed. The persistence ids before it are processed completely. It's possible to parallelize the
+ * list are not processed. The persistence ids before it are processed completely. It is possible to parallelize the
  * deletes by running several cleanup operations at the same time, each operating on different sets of `persistenceIds`.
  */
 @ApiMayChange
