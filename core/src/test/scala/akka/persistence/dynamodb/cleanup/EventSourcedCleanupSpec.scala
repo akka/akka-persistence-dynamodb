@@ -1808,6 +1808,34 @@ class EventSourcedCleanupSpec
       seqNrProbe.expectMessage(10L)
     }
 
+    "not create a snapshot item in setExpiryForAllEventsAndSnapshot when there is no snapshot" in {
+      val ackProbe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      val p = spawn(Persister(pid))
+
+      (1 to 3).foreach { n =>
+        p ! Persister.PersistWithAck(n, ackProbe.ref)
+        ackProbe.expectMessage(Done)
+      }
+
+      testKit.stop(p)
+
+      val expiryTimestamp = Instant.now().plusSeconds(60) // not expired yet
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp).futureValue
+
+      getSnapshotItemFor(pid) shouldBe None
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(3L)
+    }
+
     "set expiry for all events and snapshots for multiple persistence ids" in {
       import akka.persistence.dynamodb.internal.JournalAttributes._
 
