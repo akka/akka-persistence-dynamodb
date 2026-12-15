@@ -26,6 +26,7 @@ import com.typesafe.config.Config
 import org.scalatest.Inspectors
 import org.scalatest.OptionValues
 import org.slf4j.event.Level
+import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException
 
 object EventSourcedCleanupSpec {
   val config: Config = ConfigFactory
@@ -370,7 +371,7 @@ class EventSourcedCleanupSpec
       persistEventsWithSnapshot(pid)
 
       val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-snapshot-table.cleanup")
-      failingCleanup.deleteAll(pid, resetSequenceNumber = true).failed.futureValue
+      failingCleanup.deleteAll(pid, resetSequenceNumber = true).failed.futureValue shouldBe a[ResourceNotFoundException]
 
       getEventItemsFor(pid).size shouldBe 10
 
@@ -398,7 +399,10 @@ class EventSourcedCleanupSpec
       persistEventsWithSnapshot(pid)
 
       val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
-      failingCleanup.deleteAll(pid, resetSequenceNumber = false).failed.futureValue
+      failingCleanup
+        .deleteAll(pid, resetSequenceNumber = false)
+        .failed
+        .futureValue shouldBe a[ResourceNotFoundException]
 
       getSnapshotItemFor(pid) shouldBe None
       getEventItemsFor(pid).size shouldBe 10
@@ -429,7 +433,10 @@ class EventSourcedCleanupSpec
       persistEventsWithSnapshot(pidB)
 
       val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
-      failingCleanup.deleteAll(Vector(pidA, pidB), resetSequenceNumber = false).failed.futureValue
+      failingCleanup
+        .deleteAll(Vector(pidA, pidB), resetSequenceNumber = false)
+        .failed
+        .futureValue shouldBe a[ResourceNotFoundException]
 
       // the snapshot step ran for pidA before its event step failed
       getSnapshotItemFor(pidA) shouldBe None
@@ -1731,7 +1738,7 @@ class EventSourcedCleanupSpec
       failingCleanup
         .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = true, expiryTimestamp)
         .failed
-        .futureValue
+        .futureValue shouldBe a[ResourceNotFoundException]
 
       val eventItems = getEventItemsFor(pid)
       eventItems.size shouldBe 10
@@ -1771,7 +1778,7 @@ class EventSourcedCleanupSpec
       failingCleanup
         .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp)
         .failed
-        .futureValue
+        .futureValue shouldBe a[ResourceNotFoundException]
 
       val snapshotItem = getSnapshotItemFor(pid).value
       snapshotItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
