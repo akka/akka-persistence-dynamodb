@@ -79,7 +79,7 @@ private[multijournal] object MultiJournal {
         metadata.get(journalId).getOrElse {
           // a journal newer than the newest one in the metadata has no events, so carries its predecessor's value;
           // a journal older than the oldest one in the metadata has no events
-          if (!metadata.isEmpty && journalId > metadata.bounds._2) metadata.maxSeqNrKnown.get else 0L
+          if (!metadata.isEmpty && journalId > metadata.lastJournalId) metadata.maxSeqNrKnown.get else 0L
         }
 
     def lowerBound(journalId: Int): Long = if (journalId <= 0) 0L else upperBound(journalId - 1)
