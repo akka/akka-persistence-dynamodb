@@ -421,6 +421,26 @@ class EventSourcedCleanupSpec
       seqNrProbe.expectMessage(10L)
     }
 
+    "stop at the first failed persistence id in deleteAll for a list" in {
+      val stateProbe = createTestProbe[String]()
+      val pidA = nextPid()
+      val pidB = nextPid()
+      persistEventsWithSnapshot(pidA)
+      persistEventsWithSnapshot(pidB)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      failingCleanup.deleteAll(Vector(pidA, pidB), resetSequenceNumber = false).failed.futureValue
+
+      // the snapshot step ran for pidA before its event step failed
+      getSnapshotItemFor(pidA) shouldBe None
+      // pidB was not processed, otherwise its snapshot would be deleted too
+      getSnapshotItemFor(pidB) shouldBe defined
+
+      val p2 = spawn(Persister(pidB))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+    }
+
     // TODO: Delete before timestamp operations.
     //
     // "delete events for one persistenceId before timestamp" in {

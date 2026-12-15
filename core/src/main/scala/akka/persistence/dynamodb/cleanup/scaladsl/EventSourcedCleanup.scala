@@ -39,9 +39,10 @@ import org.slf4j.LoggerFactory
  * WARNING: reusing the same `persistenceId` after resetting the sequence number should be avoided, since it might be
  * confusing to reuse the same sequence number for new events.
  *
- * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. It's possible
- * to parallelize the deletes by running several cleanup operations at the same time, each operating on different sets
- * of `persistenceIds`.
+ * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. If the
+ * operation fails for one persistence id, the returned `Future` fails and the persistence ids after it in the list are
+ * not processed. The persistence ids before it are processed completely. It's possible to parallelize the deletes by
+ * running several cleanup operations at the same time, each operating on different sets of `persistenceIds`.
  */
 @ApiMayChange
 final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, configPath: String) {
