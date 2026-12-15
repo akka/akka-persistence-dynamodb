@@ -4,7 +4,9 @@
 
 package akka.persistence.multijournal
 
+import scala.concurrent.duration.DurationInt
 import scala.util.Success
+import scala.util.Try
 
 import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
@@ -61,8 +63,11 @@ object ReadTheWritesSpec {
 
     def events: Vector[PersistentRepr] = storedEvents
 
+    private var pushedBack: Option[TestProbeJournal.Invocation] = None
+
     def serviceNextInvocation(): TestProbeJournal.Invocation = {
-      val invocation = probe.receiveMessage()
+      val invocation = pushedBack.getOrElse(probe.receiveMessage())
+      pushedBack = None
       invocation match {
         case read: TestProbeJournal.ReadHighestSeqNr =>
           val highest = storedEvents.iterator
@@ -94,6 +99,15 @@ object ReadTheWritesSpec {
 
     def serviceInvocations(count: Int): Unit =
       (1 to count).foreach(_ => serviceNextInvocation())
+
+    /** Services one invocation if there is one within the timeout */
+    def tryServiceNextInvocation(): Boolean =
+      Try(probe.expectMessageType[TestProbeJournal.Invocation](100.millis)).toOption.exists { invocation =>
+        // put it back in front of the next receive
+        pushedBack = Some(invocation)
+        serviceNextInvocation()
+        true
+      }
   }
 }
 
@@ -113,6 +127,12 @@ class ReadTheWritesSpec
   private val lukewarm = new InMemoryJournal(TestProbeJournal.getProbe("replay-spec-lukewarm-journal"))
   private val hot = new InMemoryJournal(TestProbeJournal.getProbe("replay-spec-hot-journal"))
 
+  /** Services journal invocations until none arrive for a while */
+  private def serviceJournals(): Unit = {
+    var progressed = true
+    while (progressed) progressed = Seq(cold, lukewarm, hot).map(_.tryServiceNextInvocation()).contains(true)
+  }
+
   "MultiJournal" should {
     "read events written before and during journal migrations" in {
       val pid = nextPid()
@@ -120,36 +140,33 @@ class ReadTheWritesSpec
 
       val beforeMigration = spawn(TestActor(pid, "cold-journal"))
       beforeMigration ! GetState(stateProbe.ref)
-      cold.serviceInvocations(1)
+      serviceJournals()
       stateProbe.expectMessage(Vector.empty)
 
       beforeMigration ! Persist(Seq("cold-1", "cold-2"), stateProbe.ref)
-      cold.serviceInvocations(1)
+      serviceJournals()
       stateProbe.expectMessage(Vector("cold-1", "cold-2"))
       cold.events.map(_.metadata) should contain only None
       testKit.stop(beforeMigration)
 
       val withLukewarm = spawn(TestActor(pid, "two-journal"))
       withLukewarm ! GetState(stateProbe.ref)
-      lukewarm.serviceInvocations(1)
-      cold.serviceInvocations(2)
+      serviceJournals()
       stateProbe.expectMessage(Vector("cold-1", "cold-2"))
 
       withLukewarm ! Persist(Seq("lukewarm-3", "lukewarm-4"), stateProbe.ref)
-      lukewarm.serviceInvocations(1)
+      serviceJournals()
       stateProbe.expectMessage(Vector("cold-1", "cold-2", "lukewarm-3", "lukewarm-4"))
       lukewarm.events.map(_.metadata) should contain only Some(MultiJournalMetadata(Map(0 -> 2L)))
       testKit.stop(withLukewarm)
 
       val withHot = spawn(TestActor(pid, "three-journal"))
       withHot ! GetState(stateProbe.ref)
-      hot.serviceInvocations(1)
-      lukewarm.serviceInvocations(2)
-      cold.serviceInvocations(2)
+      serviceJournals()
       stateProbe.expectMessage(Vector("cold-1", "cold-2", "lukewarm-3", "lukewarm-4"))
 
       withHot ! Persist(Seq("hot-5", "hot-6"), stateProbe.ref)
-      hot.serviceInvocations(1)
+      serviceJournals()
       val allEvents = Vector("cold-1", "cold-2", "lukewarm-3", "lukewarm-4", "hot-5", "hot-6")
       stateProbe.expectMessage(allEvents)
       hot.events.map(_.metadata) should contain only Some(MultiJournalMetadata(Map(0 -> 2L, 1 -> 4L)))
@@ -157,9 +174,7 @@ class ReadTheWritesSpec
 
       val restarted = spawn(TestActor(pid, "three-journal"))
       restarted ! GetState(stateProbe.ref)
-      hot.serviceInvocations(2)
-      lukewarm.serviceInvocations(2)
-      cold.serviceInvocations(2)
+      serviceJournals()
       stateProbe.expectMessage(allEvents)
       testKit.stop(restarted)
     }

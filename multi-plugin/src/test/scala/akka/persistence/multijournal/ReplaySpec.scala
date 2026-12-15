@@ -6,17 +6,19 @@ package akka.persistence.multijournal
 
 import java.time.Instant
 
-import scala.concurrent.Promise
 import scala.concurrent.Future
+import scala.concurrent.Promise
 import scala.concurrent.duration.DurationInt
 
 import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.LoggingTestKit
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
-import akka.testkit.TestProbe
+import akka.actor.testkit.typed.scaladsl.{ TestProbe => TypedTestProbe }
+import akka.persistence.AtomicWrite
 import akka.persistence.JournalProtocol
 import akka.persistence.Persistence
 import akka.persistence.PersistentRepr
+import akka.testkit.TestProbe
 import com.typesafe.config.Config
 import com.typesafe.config.ConfigFactory
 import org.scalatest.BeforeAndAfterEach
@@ -51,6 +53,8 @@ object ReplaySpec {
   val TwoJournalsConfig = ConfigFactory
     .parseString("""
     |akka.persistence.multi-journal {
+    |  # the replay filter buffers events, which would hide whether they are passed on as they arrive
+    |  replay-filter.mode = off
     |  journals {
     |    0 = "cold-journal"
     |    1 = "lukewarm-journal"
@@ -71,6 +75,10 @@ object ReplaySpec {
     .withFallback(Journals)
     .withFallback(ConfigFactory.load())
 
+  val ThreeJournalReadOnlyTailConfig = ConfigFactory
+    .parseString("akka.persistence.multi-journal.read-only-tail = 1")
+    .withFallback(ThreeJournalConfig)
+
   class Setup(td: TestData)(implicit classicSystem: akka.actor.ActorSystem) {
     val pid = td.nextPid()
     val actorProbe = TestProbe()
@@ -81,9 +89,78 @@ object ReplaySpec {
     def event(seqNr: Long, time: Instant, metadata: Option[Any]): PersistentRepr =
       metadata.fold(baseEvent(seqNr, time))(m => baseEvent(seqNr, time).withMetadata(m))
 
+    def events(seqNrs: Seq[Long], metadata: Option[Any]): Seq[PersistentRepr] =
+      seqNrs.map(event(_, Instant.now(), metadata))
+
     private def baseEvent(seqNr: Long, time: Instant): PersistentRepr =
       PersistentRepr(s"e-$seqNr", seqNr, pid).withTimestamp(time.toEpochMilli)
   }
+}
+
+/**
+ * Answers the calls the multi-journal makes to a journal. The probe journals are plain `AsyncWriteJournal`s, so each
+ * replay request shows up as a read of the highest sequence number, followed by a replay if there is anything to
+ * replay.
+ */
+trait JournalAnswers { this: ScalaTestWithActorTestKit =>
+  import ProbeOps._
+
+  /** The multi-journal asking a journal for its latest event, when locating the events for the pid */
+  def answerProbe(
+      journal: TypedTestProbe[TestProbeJournal.Invocation],
+      pid: String,
+      highest: Long,
+      latest: Option[PersistentRepr]): Unit = {
+    journal.asserting[TestProbeJournal.ReadHighestSeqNr] { read =>
+      read.pid shouldBe pid
+      read.fromSequenceNr shouldBe 0
+      read.promise.success(highest)
+    }
+    if (highest > 0) {
+      journal.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.pid shouldBe pid
+        replay.fromSequenceNr shouldBe -1
+        replay.toSequenceNr shouldBe highest
+        replay.max shouldBe 1
+        replay.promise.success(latest.toSeq)
+      }
+    }
+  }
+
+  /** The multi-journal replaying a range of events from a journal */
+  def answerReplay(
+      journal: TypedTestProbe[TestProbeJournal.Invocation],
+      pid: String,
+      from: Long,
+      to: Long,
+      max: Long,
+      highest: Long,
+      events: Seq[PersistentRepr]): Unit = {
+    journal.asserting[TestProbeJournal.ReadHighestSeqNr] { read =>
+      read.pid shouldBe pid
+      read.fromSequenceNr shouldBe math.max(0L, from - 1)
+      read.promise.success(highest)
+    }
+    if (math.min(to, highest) >= from) {
+      journal.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.pid shouldBe pid
+        replay.fromSequenceNr shouldBe from
+        replay.toSequenceNr shouldBe math.min(to, highest)
+        replay.max shouldBe max
+        replay.promise.success(events)
+      }
+    }
+  }
+
+  def expectReplayed(actorProbe: TestProbe, seqNrs: Seq[Long]): Unit =
+    seqNrs.foreach { seqNr =>
+      val replayed = actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent
+      replayed.sequenceNr shouldBe seqNr
+      replayed.metadata shouldBe empty
+    }
+
+  def expectRecoverySuccess(actorProbe: TestProbe, highest: Long): Unit =
+    actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe highest
 }
 
 abstract class SingleJournalReplaySpecBase(config: Config, journalId: Int)
@@ -91,7 +168,8 @@ abstract class SingleJournalReplaySpecBase(config: Config, journalId: Int)
     with AnyWordSpecLike
     with BeforeAndAfterEach
     with LogCapturing
-    with TestData {
+    with TestData
+    with JournalAnswers {
   import ProbeOps._
   import ReplaySpec._
 
@@ -105,6 +183,7 @@ abstract class SingleJournalReplaySpecBase(config: Config, journalId: Int)
     promise.future
   }
 
+  // Journal 0 cannot have legitimate metadata; the shifted journal has metadata about events in (unconfigured) journal 0
   def metadataForEarlierEvents(highestSequenceNr: Long): Option[MultiJournalMetadata] =
     if (journalId == 0) None else Some(MultiJournalMetadata(Map(0 -> highestSequenceNr)))
 
@@ -121,29 +200,22 @@ abstract class SingleJournalReplaySpecBase(config: Config, journalId: Int)
     coldJournalProbe.expectNoMessage(10.millis)
   }
 
-  // Journal 0 cannot have legitimate metadata; the shifted journal uses metadata to locate earlier events in journal 0.
   (if (journalId == 0) "MultiJournal (one journal)" else "MultiJournal (one shifted journal)") should {
     "report failed replays" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.failure(new RuntimeException("journal go boom"))
+      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { read =>
+        read.promise.failure(new RuntimeException("journal go boom"))
       }
       actorProbe.expectMsgType[JournalProtocol.ReplayMessagesFailure].cause.getMessage shouldBe "journal go boom"
       getMetadata(pid).futureValue shouldBe Map.empty
 
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(6)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 6
-        rm.promise.failure(new RuntimeException("journal go boom (replaying)"))
+      answerProbe(coldJournalProbe, pid, 6, Some(event(6, Instant.now(), None)))
+      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(6)
+      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.fromSequenceNr shouldBe 1
+        replay.toSequenceNr shouldBe 6
+        replay.promise.failure(new RuntimeException("journal go boom (replaying)"))
       }
       actorProbe
         .expectMsgType[JournalProtocol.ReplayMessagesFailure]
@@ -154,363 +226,191 @@ abstract class SingleJournalReplaySpecBase(config: Config, journalId: Int)
 
     "proxy replay (no snapshot) [no events in journal]" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(0)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 0
+      answerProbe(coldJournalProbe, pid, 0, None)
+      expectRecoverySuccess(actorProbe, 0)
       getMetadata(pid).futureValue shouldBe Map.empty
     }
 
     "proxy replay (no snapshot) [events in journal]" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(10)
-      }
-      val eventsFromColdJournal = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe Long.MaxValue
-        val events = (1 to 10).map(event(_, Instant.now(), None))
-        rm.promise.success(events)
-        events
-      }
-
-      (1 to 10).map { seqNr =>
-        val repr = actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent
-        repr.metadata shouldBe empty
-        repr shouldBe eventsFromColdJournal(seqNr - 1)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
+      answerProbe(coldJournalProbe, pid, 10, Some(event(10, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 1, 10, Long.MaxValue, 10, events(1L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
       getMetadata(pid).futureValue shouldBe Map.empty
     }
 
     "proxy replay (no snapshot) [deleted events in journal]" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(11)
-      }
-      val eventsFromColdJournal = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 11
-        rm.max shouldBe Long.MaxValue
-        val events = (6 to 11).map(event(_, Instant.now(), metadataForEarlierEvents(5)))
-        rm.promise.success(events)
-        events
-      }
-
-      (6 to 11).foreach { seqNr =>
-        val repr = actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent
-        repr.metadata shouldBe empty
-        repr shouldBe eventsFromColdJournal(seqNr - 6)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 11
+      answerProbe(coldJournalProbe, pid, 11, Some(event(11, Instant.now(), metadataForEarlierEvents(5))))
+      // in the shifted journal, the metadata says that events up to 5 are in (unconfigured) journal 0
+      val from = if (journalId == 0) 1L else 6L
+      answerReplay(coldJournalProbe, pid, from, 11, Long.MaxValue, 11, events(6L to 11L, metadataForEarlierEvents(5)))
+      expectReplayed(actorProbe, 6L to 11L)
+      expectRecoverySuccess(actorProbe, 11)
       getMetadata(pid).futureValue shouldBe metadataAsMap(5)
     }
 
     "proxy replay (from snapshot) [no events since snapshot]" in new Setup(this) {
-      val snapshotSeqNr = 42L
-      journal ! replayMessagesReq(snapshotSeqNr + 1, Long.MaxValue, Long.MaxValue)
-      val metadataFut = getMetadata(pid)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 42
-        rhsn.promise.success(42)
-      }
-      // multi-plugin declares success and checks the last event for metadata, which looks to the proxied journal
-      // like another replay
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 42
-      akka.pattern.after(30.millis)(metadataFut).value shouldBe None
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(42) // another test checks the behavior if this changes under us
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 42
-        rm.max shouldBe 1
-        rm.promise.success(Seq(event(42, Instant.now(), None)))
-      }
-      metadataFut.futureValue shouldBe Map.empty
+      journal ! replayMessagesReq(43, Long.MaxValue, Long.MaxValue)
+      // the latest event is enough to know that there is nothing to replay
+      answerProbe(coldJournalProbe, pid, 42, Some(event(42, Instant.now(), None)))
+      expectRecoverySuccess(actorProbe, 42)
+      getMetadata(pid).futureValue shouldBe Map.empty
     }
 
     "proxy replay (from snapshot) [some events after snapshot are deleted/expired]" in new Setup(this) {
-      val snapshotSeqNr = 420L
-      journal ! replayMessagesReq(snapshotSeqNr + 1, Long.MaxValue, Long.MaxValue)
-      val metadataFut = getMetadata(pid)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 420
-        rhsn.promise.success(567)
-      }
-      val eventsFromColdJournal = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 421
-        rm.toSequenceNr shouldBe 567
-        rm.max shouldBe Long.MaxValue
-        val events = (499 to 567).map(event(_, Instant.now(), metadataForEarlierEvents(460)))
-        rm.promise.success(events)
-        events
-      }
-
-      (499 to 567).foreach { seqNr =>
-        val repr = actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent
-        repr.metadata shouldBe empty
-        repr shouldBe eventsFromColdJournal(seqNr - 499)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 567
-      metadataFut.futureValue shouldBe metadataAsMap(460)
+      journal ! replayMessagesReq(421, Long.MaxValue, Long.MaxValue)
+      answerProbe(coldJournalProbe, pid, 567, Some(event(567, Instant.now(), metadataForEarlierEvents(460))))
+      val from = if (journalId == 0) 421L else 461L
+      answerReplay(
+        coldJournalProbe,
+        pid,
+        from,
+        Long.MaxValue,
+        Long.MaxValue,
+        567,
+        events(499L to 567L, metadataForEarlierEvents(460)))
+      expectReplayed(actorProbe, 499L to 567L)
+      expectRecoverySuccess(actorProbe, 567)
+      getMetadata(pid).futureValue shouldBe metadataAsMap(460)
     }
 
     "proxy bounded replays" in new Setup(this) {
       journal ! replayMessagesReq(50, 550, 501)
-      val metadataFut = getMetadata(pid)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.promise.success(1000)
-      }
-      val eventsFromColdJournal = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 50
-        rm.toSequenceNr shouldBe 550
-        rm.max shouldBe 501
-        val events = (50 to 550).map(event(_, Instant.now(), metadataForEarlierEvents(49)))
-        rm.promise.success(events)
-        events
-      }
-
-      (50 to 550).foreach { seqNr =>
-        val repr = actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent
-        repr.metadata shouldBe empty
-        repr shouldBe eventsFromColdJournal(seqNr - 50)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 1000
-      akka.pattern.after(30.millis)(metadataFut).value shouldBe None
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.promise.success(1000)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.promise.success(Seq(event(1000, Instant.now(), metadataForEarlierEvents(49))))
-      }
-      metadataFut.futureValue shouldBe metadataAsMap(49)
+      answerProbe(coldJournalProbe, pid, 1000, Some(event(1000, Instant.now(), metadataForEarlierEvents(49))))
+      answerReplay(coldJournalProbe, pid, 50, 550, 501, 1000, events(50L to 550L, metadataForEarlierEvents(49)))
+      expectReplayed(actorProbe, 50L to 550L)
+      expectRecoverySuccess(actorProbe, 1000)
+      getMetadata(pid).futureValue shouldBe metadataAsMap(49)
     }
 
     "support the read-highest-seq-nr query" in new Setup(this) {
       journal ! replayMessagesReq(1, 0, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(20)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 20
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(20)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 20
-        rm.promise.success(Nil)
-      }
+      answerProbe(coldJournalProbe, pid, 20, Some(event(20, Instant.now(), None)))
+      expectRecoverySuccess(actorProbe, 20)
     }
 
     "support the replay-only-last query" in new Setup(this) {
       journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(27)
-      }
-      val evt = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 27
-        val genEvent = event(27, Instant.now(), metadataForEarlierEvents(13))
-        rm.promise.success(Seq(genEvent))
-        genEvent
-      }
-      actorProbe.asserting[JournalProtocol.ReplayedMessage] { rm =>
-        rm.persistent.metadata shouldBe empty
-        rm.persistent shouldBe evt
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 27
+      answerProbe(coldJournalProbe, pid, 27, Some(event(27, Instant.now(), metadataForEarlierEvents(13))))
+      expectReplayed(actorProbe, Seq(27L))
+      expectRecoverySuccess(actorProbe, 27)
       getMetadata(pid).futureValue shouldBe metadataAsMap(13)
     }
 
-    "detect competing writes when checking for metadata" in new Setup(this) {
+    "support the replay-only-last query when the latest event is deleted" in new Setup(this) {
+      journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue)
+      answerProbe(coldJournalProbe, pid, 27, None)
+      expectRecoverySuccess(actorProbe, 27)
+    }
+
+    "support the replay-only-last query below the highest sequence number" in new Setup(this) {
+      journal ! replayMessagesReq(-1, 10, Long.MaxValue)
+      answerProbe(coldJournalProbe, pid, 27, Some(event(27, Instant.now(), None)))
+      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(27)
+      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.fromSequenceNr shouldBe -1
+        replay.toSequenceNr shouldBe 10
+        replay.max shouldBe 1
+        replay.promise.success(Seq(event(10, Instant.now(), None)))
+      }
+      expectReplayed(actorProbe, Seq(10L))
+      expectRecoverySuccess(actorProbe, 27)
+    }
+
+    "replay nothing when max is 0" in new Setup(this) {
+      journal ! replayMessagesReq(1, Long.MaxValue, 0)
+      answerProbe(coldJournalProbe, pid, 27, Some(event(27, Instant.now(), None)))
+      expectRecoverySuccess(actorProbe, 27)
+    }
+
+    "detect competing writes while replaying" in new Setup(this) {
       journal ! replayMessagesReq(1, 10, 10)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(30)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.toSequenceNr shouldBe 10
-        rm.promise.success((1 to 10).map(event(_, Instant.now(), None)))
-      }
-      actorProbe.receiveN(11).iterator.zipWithIndex.foreach { case (msg, i) =>
-        if (i < 10) {
-          msg shouldBe a[JournalProtocol.ReplayedMessage]
-          msg.asInstanceOf[JournalProtocol.ReplayedMessage].persistent.sequenceNr shouldBe (i + 1)
-        } else {
-          msg shouldBe a[JournalProtocol.RecoverySuccess]
-          msg.asInstanceOf[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 30
-        }
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(32)
-      }
+      answerProbe(coldJournalProbe, pid, 30, Some(event(30, Instant.now(), None)))
       LoggingTestKit
         .error(s"Detected competing write for [$pid], stopping per-pid actor (expected=30, actual=32)")
         .expect {
-          coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-            rm.fromSequenceNr shouldBe -1
-            rm.toSequenceNr shouldBe 32
-            rm.promise.success(Seq(event(32, Instant.now(), None)))
-          }
+          // another writer wrote 31 and 32 since we located the events
+          answerReplay(coldJournalProbe, pid, 1, 10, 10, 32, events(1L to 10L, None))
         }
+      expectReplayed(actorProbe, 1L to 10L)
+      actorProbe.expectMsgType[JournalProtocol.ReplayMessagesFailure]
     }
 
     "serve replays after a competing write from a new per-pid actor" in new Setup(this) {
       journal ! replayMessagesReq(1, 10, 10)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(30)
-      coldJournalProbe
-        .expectMessageType[TestProbeJournal.ReplayMessages]
-        .promise
-        .success((1 to 10).map(event(_, Instant.now(), None)))
-      actorProbe.receiveN(10).foreach { _ shouldBe a[JournalProtocol.ReplayedMessage] }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 30
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(32)
+      answerProbe(coldJournalProbe, pid, 30, Some(event(30, Instant.now(), None)))
       LoggingTestKit.error(s"Detected competing write for [$pid]").expect {
-        coldJournalProbe
-          .expectMessageType[TestProbeJournal.ReplayMessages]
-          .promise
-          .success(Seq(event(32, Instant.now(), None)))
+        answerReplay(coldJournalProbe, pid, 1, 10, 10, 32, events(1L to 10L, None))
       }
+      actorProbe.receiveN(11)
 
-      // the per-pid actor which detected the competing write must not handle this
       val otherProbe = TestProbe()
       journal ! replayMessagesReq(31, Long.MaxValue, Long.MaxValue).copy(persistentActor = otherProbe.ref)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 30
-        rhsn.promise.success(32)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 31
-        rm.toSequenceNr shouldBe 32
-        rm.promise.success((31 to 32).map(event(_, Instant.now(), None)))
-      }
-      (31 to 32).foreach { seqNr =>
-        otherProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent.sequenceNr shouldBe seqNr
-      }
-      otherProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 32
+      answerProbe(coldJournalProbe, pid, 32, Some(event(32, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 31, 32, Long.MaxValue, 32, events(31L to 32L, None))
+      expectReplayed(otherProbe, 31L to 32L)
+      expectRecoverySuccess(otherProbe, 32)
     }
 
     "hand off a replay queued behind a competing write to a new per-pid actor" in new Setup(this) {
       journal ! replayMessagesReq(1, 10, 10)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(30)
-      coldJournalProbe
-        .expectMessageType[TestProbeJournal.ReplayMessages]
-        .promise
-        .success((1 to 10).map(event(_, Instant.now(), None)))
-      actorProbe.receiveN(10).foreach { _ shouldBe a[JournalProtocol.ReplayedMessage] }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 30
-      val probe = coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr]
+      answerProbe(coldJournalProbe, pid, 30, Some(event(30, Instant.now(), None)))
+      val read = coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr]
 
-      // queued behind the metadata probe
+      // queued behind the first replay
       val otherProbe = TestProbe()
       journal ! replayMessagesReq(31, Long.MaxValue, Long.MaxValue).copy(persistentActor = otherProbe.ref)
       otherProbe.expectNoMessage(100.millis)
 
-      probe.promise.success(32)
+      read.promise.success(32)
       LoggingTestKit.error(s"Detected competing write for [$pid]").expect {
         coldJournalProbe
           .expectMessageType[TestProbeJournal.ReplayMessages]
           .promise
-          .success(Seq(event(32, Instant.now(), None)))
+          .success(events(1L to 10L, None))
       }
+      actorProbe.receiveN(11)
 
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 30
-        rhsn.promise.success(32)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 31
-        rm.toSequenceNr shouldBe 32
-        rm.promise.success((31 to 32).map(event(_, Instant.now(), None)))
-      }
-      (31 to 32).foreach { seqNr =>
-        otherProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent.sequenceNr shouldBe seqNr
-      }
-      otherProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 32
+      answerProbe(coldJournalProbe, pid, 32, Some(event(32, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 31, 32, Long.MaxValue, 32, events(31L to 32L, None))
+      expectReplayed(otherProbe, 31L to 32L)
+      expectRecoverySuccess(otherProbe, 32)
     }
 
     "delay simultaneous recoveries for the same pid" in new Setup(this) {
       journal ! replayMessagesReq(1, 10, 10)
       val otherProbe = TestProbe()
       journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue).copy(persistentActor = otherProbe.ref)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(100)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 10
-        rm.promise.success((1 to 10).map(event(_, Instant.now(), None)))
-      }
-      actorProbe.receiveN(10).foreach { _ shouldBe a[JournalProtocol.ReplayedMessage] }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 100
+      val lastEvent = event(100, Instant.now(), None)
 
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(100)
-      }
-      val lastEvent = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 100
-        val evt = event(100, Instant.now(), None)
-        rm.promise.success(Seq(evt))
-        evt
-      }
+      answerProbe(coldJournalProbe, pid, 100, Some(lastEvent))
+      answerReplay(coldJournalProbe, pid, 1, 10, 10, 100, events(1L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 100)
       otherProbe.expectNoMessage(10.millis)
 
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(100)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 100
-        rm.promise.success(Seq(lastEvent))
-      }
+      answerProbe(coldJournalProbe, pid, 100, Some(lastEvent))
       actorProbe.expectNoMessage(10.millis)
-      otherProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent.sequenceNr shouldBe 100
-      otherProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 100
+      otherProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe lastEvent
+      expectRecoverySuccess(otherProbe, 100)
     }
 
     "strip future metadata from the events" in new Setup(this) {
       journal ! replayMessagesReq(4, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-
-      val events = ((4 to 14).iterator.map(event(_, Instant.now(), None)) ++ (Some(
-        event(15, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 3, 1 -> 30))))))).toSeq
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReplayMessages].promise.success(events)
-
-      actorProbe.receiveN(11).iterator.zip(events.iterator.take(14)).foreach { case (msg, event) =>
-        msg shouldBe a[JournalProtocol.ReplayedMessage]
-        msg.asInstanceOf[JournalProtocol.ReplayedMessage].persistent shouldBe event
-      }
-      actorProbe.asserting[JournalProtocol.ReplayedMessage] { rm =>
-        rm.persistent.sequenceNr shouldBe 15
-        rm.persistent.metadata shouldBe empty
-      }
+      val withFutureMetadata = event(15, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 3, 1 -> 30))))
+      answerProbe(coldJournalProbe, pid, 15, Some(withFutureMetadata))
+      answerReplay(
+        coldJournalProbe,
+        pid,
+        4,
+        Long.MaxValue,
+        Long.MaxValue,
+        15,
+        events(4L to 14L, None) :+ withFutureMetadata)
+      expectReplayed(actorProbe, 4L to 15L)
+      expectRecoverySuccess(actorProbe, 15)
 
       journalId match {
         case 0 => getMetadata(pid).futureValue shouldBe Map.empty
@@ -529,7 +429,8 @@ class TwoJournalReplaySpec
     with AnyWordSpecLike
     with BeforeAndAfterEach
     with LogCapturing
-    with TestData {
+    with TestData
+    with JournalAnswers {
   import ProbeOps._
   import ReplaySpec._
 
@@ -542,16 +443,6 @@ class TwoJournalReplaySpec
     val promise = Promise[Map[Int, Long]]()
     journal ! MultiJournal.GetMetadata(pid, promise)
     promise.future
-  }
-
-  def startReplay(setup: Setup, fromSeqNr: Long, toSeqNr: Long, max: Long): Unit = {
-    import setup._
-    journal ! replayMessagesReq(fromSeqNr, toSeqNr, max)
-    lukewarmJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-      rhsn.pid shouldBe pid
-      rhsn.fromSequenceNr shouldBe math.max(0L, fromSeqNr - 1)
-      rhsn.promise.success(0)
-    }
   }
 
   override def beforeAll(): Unit = {
@@ -567,375 +458,208 @@ class TwoJournalReplaySpec
 
   "MultiJournal (two journals, events only in cold journal)" should {
     "report failed replays" in new Setup(this) {
-      startReplay(this, 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.failure(new RuntimeException("journal go boom"))
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { read =>
+        read.promise.failure(new RuntimeException("journal go boom"))
       }
       actorProbe.expectMsgType[JournalProtocol.ReplayMessagesFailure].cause.getMessage shouldBe "journal go boom"
-      getMetadata(pid).futureValue shouldBe Map.empty
-
-      startReplay(this, 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(6)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 6
-        rm.promise.failure(new RuntimeException("journal go boom (replaying)"))
-      }
-      actorProbe
-        .expectMsgType[JournalProtocol.ReplayMessagesFailure]
-        .cause
-        .getMessage shouldBe "journal go boom (replaying)"
       getMetadata(pid).futureValue shouldBe Map.empty
     }
 
     "proxy replay (no snapshot) [no events in either journal]" in new Setup(this) {
-      startReplay(this, 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.pid shouldBe pid
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(0)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 0
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      answerProbe(coldJournalProbe, pid, 0, None)
+      expectRecoverySuccess(actorProbe, 0)
       getMetadata(pid).futureValue shouldBe Map.empty
     }
 
     "proxy replay (no snapshot) [events in cold journal]" in new Setup(this) {
-      startReplay(this, 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      val events = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.pid shouldBe pid
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe Long.MaxValue
-        val events = (1 to 10).map(event(_, Instant.now(), None))
-        rm.promise.success(events)
-        events
-      }
-      events.foreach { expected =>
-        actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe expected
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      answerProbe(coldJournalProbe, pid, 10, Some(event(10, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 1, 10, Long.MaxValue, 10, events(1L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
       getMetadata(pid).futureValue shouldBe Map(0 -> 10L)
     }
 
-    "proxy replay (no snapshot) [deleted events in cold journal]" in new Setup(this) {
-      startReplay(this, 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(11)
-      val events = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 11
-        val events = (6 to 11).map(event(_, Instant.now(), None))
-        rm.promise.success(events)
-        events
-      }
-      events.foreach { expected =>
-        actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe expected
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 11
-      getMetadata(pid).futureValue shouldBe Map(0 -> 11L)
-    }
-
     "proxy replay (from snapshot) [no events since snapshot]" in new Setup(this) {
-      val snapshotSeqNr = 42L
-      startReplay(this, snapshotSeqNr + 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe snapshotSeqNr
-        rhsn.promise.success(snapshotSeqNr)
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe snapshotSeqNr
-      getMetadata(pid).futureValue shouldBe Map.empty
-    }
-
-    "proxy replay (from snapshot) [some cold events after snapshot are deleted/expired]" in new Setup(this) {
-      val snapshotSeqNr = 420L
-      startReplay(this, snapshotSeqNr + 1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(567)
-      val events = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe 421
-        rm.toSequenceNr shouldBe 567
-        val events = (499 to 567).map(event(_, Instant.now(), None))
-        rm.promise.success(events)
-        events
-      }
-      events.foreach { expected =>
-        actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe expected
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 567
-      getMetadata(pid).futureValue shouldBe Map(0 -> 567L)
-    }
-
-    "proxy bounded replays" in new Setup(this) {
-      startReplay(this, 50, 550, 501)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(1000)
-      val events = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe 50
-        rm.toSequenceNr shouldBe 550
-        rm.max shouldBe 501
-        val events = (50 to 550).map(event(_, Instant.now(), None))
-        rm.promise.success(events)
-        events
-      }
-      events.foreach { expected =>
-        actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe expected
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 1000
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(1000)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 1000
-        rm.promise.success(Seq(event(1000, Instant.now(), None)))
-      }
-      getMetadata(pid).futureValue shouldBe Map(0 -> 1000L)
-    }
-
-    "support the read-highest-seq-nr query" in new Setup(this) {
-      startReplay(this, 1, 0, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(20)
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 20
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(20)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 20
-        rm.promise.success(Nil)
-      }
-      getMetadata(pid).futureValue shouldBe Map(0 -> 20L)
+      journal ! replayMessagesReq(43, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      answerProbe(coldJournalProbe, pid, 42, Some(event(42, Instant.now(), None)))
+      expectRecoverySuccess(actorProbe, 42)
+      getMetadata(pid).futureValue shouldBe Map(0 -> 42L)
     }
 
     "support the replay-only-last query" in new Setup(this) {
-      startReplay(this, -1, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(27)
-      val evt = coldJournalProbe.asserting { (rm: TestProbeJournal.ReplayMessages) =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 27
-        val evt = event(27, Instant.now(), None)
-        rm.promise.success(Seq(evt))
-        evt
-      }
-      actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe evt
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 27
+      journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      answerProbe(coldJournalProbe, pid, 27, Some(event(27, Instant.now(), None)))
+      expectReplayed(actorProbe, Seq(27L))
+      expectRecoverySuccess(actorProbe, 27)
       getMetadata(pid).futureValue shouldBe Map(0 -> 27L)
-    }
-
-    "detect competing writes when checking for metadata" in new Setup(this) {
-      startReplay(this, 1, 10, 10)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(30)
-      coldJournalProbe
-        .expectMessageType[TestProbeJournal.ReplayMessages]
-        .promise
-        .success((1 to 10).map(event(_, Instant.now(), None)))
-      actorProbe.receiveN(10).foreach { _ shouldBe a[JournalProtocol.ReplayedMessage] }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 30
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(32)
-      LoggingTestKit.error(s"Detected competing write for [$pid], stopping per-pid actor").expect {
-        coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-          rm.fromSequenceNr shouldBe -1
-          rm.toSequenceNr shouldBe 32
-          rm.promise.success(Seq(event(32, Instant.now(), None)))
-        }
-      }
-    }
-
-    "delay simultaneous recoveries for the same pid" in new Setup(this) {
-      journal ! replayMessagesReq(1, 10, 10)
-      val otherProbe = TestProbe()
-      journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue).copy(persistentActor = otherProbe.ref)
-
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(0)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(100)
-      coldJournalProbe
-        .expectMessageType[TestProbeJournal.ReplayMessages]
-        .promise
-        .success((1 to 10).map(event(_, Instant.now(), None)))
-      actorProbe.receiveN(10).foreach { _ shouldBe a[JournalProtocol.ReplayedMessage] }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 100
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(100)
-      val lastEvent = event(100, Instant.now(), None)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReplayMessages].promise.success(Seq(lastEvent))
-
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(0)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(100)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReplayMessages].promise.success(Seq(lastEvent))
-      otherProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe lastEvent
-      otherProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 100
-    }
-
-    "replay from a sequence number above 1" in new Setup(this) {
-      startReplay(this, 4, Long.MaxValue, Long.MaxValue)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      val events = (4 to 15).map(event(_, Instant.now(), None))
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReplayMessages].promise.success(events)
-      events.foreach { expected =>
-        actorProbe.expectMsgType[JournalProtocol.ReplayedMessage].persistent shouldBe expected
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
-      getMetadata(pid).futureValue shouldBe Map(0 -> 15L)
     }
   }
 
   "MultiJournal (history shifts from cold to lukewarm journal)" should {
-    "replay across the journal boundary" in new Setup(this) {
+    "replay across the journal boundary, oldest journal first, delivering events as they arrive" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((1 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (1 to 10).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      // delivered before the lukewarm journal has answered
+      expectReplayed(actorProbe, 1L to 5L)
+      answerReplay(
+        lukewarmJournalProbe,
+        pid,
+        6,
+        10,
+        Long.MaxValue,
+        10,
+        events(6L to 10L, Some(MultiJournalMetadata(Map(0 -> 5)))))
+      expectReplayed(actorProbe, 6L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
       getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
     }
 
     "replay from a snapshot before the journal boundary" in new Setup(this) {
       journal ! replayMessagesReq(4, Long.MaxValue, Long.MaxValue)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 3
-        rhsn.promise.success(10)
-      }
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 4
-        rm.toSequenceNr shouldBe 10
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 3
-        rhsn.promise.success(5)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 4
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((4 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (4 to 10).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(coldJournalProbe, pid, 4, 5, Long.MaxValue, 5, events(4L to 5L, None))
+      answerReplay(
+        lukewarmJournalProbe,
+        pid,
+        6,
+        Long.MaxValue,
+        Long.MaxValue,
+        10,
+        events(6L to 10L, Some(MultiJournalMetadata(Map(0 -> 5)))))
+      expectReplayed(actorProbe, 4L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
     }
 
     "avoid the cold journal when recovery starts after the journal boundary" in new Setup(this) {
       journal ! replayMessagesReq(8, Long.MaxValue, Long.MaxValue)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 7
-        rhsn.promise.success(10)
-      }
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 8
-        rm.toSequenceNr shouldBe 10
-        rm.promise.success((8 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      (8 to 10).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(
+        lukewarmJournalProbe,
+        pid,
+        8,
+        Long.MaxValue,
+        Long.MaxValue,
+        10,
+        events(8L to 10L, Some(MultiJournalMetadata(Map(0 -> 5)))))
+      expectReplayed(actorProbe, 8L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
     }
 
     "support bounded replays across the journal boundary" in new Setup(this) {
       journal ! replayMessagesReq(3, 8, 6)
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 3
-        rm.toSequenceNr shouldBe 8
-        rm.max shouldBe 6
-        rm.promise.success((6 to 8).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe 1
-        rm.promise.success(Seq(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(coldJournalProbe, pid, 3, 5, 6, 5, events(3L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, 8, 3, 10, events(6L to 8L, Some(MultiJournalMetadata(Map(0 -> 5)))))
+      expectReplayed(actorProbe, 3L to 8L)
+      expectRecoverySuccess(actorProbe, 10)
+    }
 
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 3
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe 6
-        rm.promise.success((3 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (3 to 8).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
+    "stop replaying once max events have been delivered" in new Setup(this) {
+      journal ! replayMessagesReq(1, Long.MaxValue, 4)
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(coldJournalProbe, pid, 1, 5, 4, 5, events(1L to 4L, None))
+      expectReplayed(actorProbe, 1L to 4L)
+      expectRecoverySuccess(actorProbe, 10)
     }
 
     "support replay-only-last from the lukewarm journal" in new Setup(this) {
       journal ! replayMessagesReq(-1, Long.MaxValue, Long.MaxValue)
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      val lastEvent = event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReplayMessages].promise.success(Seq(lastEvent))
-
-      actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-        replayed.persistent.sequenceNr shouldBe 10
-        replayed.persistent.metadata shouldBe empty
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      expectReplayed(actorProbe, Seq(10L))
+      expectRecoverySuccess(actorProbe, 10)
       getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
+    }
+
+    "support replay-only-last from the cold journal, below the highest sequence number" in new Setup(this) {
+      journal ! replayMessagesReq(-1, 3, Long.MaxValue)
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
+      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.fromSequenceNr shouldBe -1
+        replay.toSequenceNr shouldBe 3
+        replay.promise.success(Seq(event(3, Instant.now(), None)))
+      }
+      expectReplayed(actorProbe, Seq(3L))
+      expectRecoverySuccess(actorProbe, 10)
     }
 
     "replay lukewarm events when the start of history is deleted/expired and the cold journal has no events" in new Setup(
       this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 5
-        // events 1 and 2 were deleted/expired
-        rm.promise.success((3 to 5).map(event(_, Instant.now(), Some(MultiJournalMetadata.Empty))))
-      }
-
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 0
-        rhsn.promise.success(0)
-      }
-
-      (3 to 5).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 5
+      answerProbe(lukewarmJournalProbe, pid, 5, Some(event(5, Instant.now(), Some(MultiJournalMetadata.Empty))))
+      // the metadata says the cold journal has no events, so it isn't asked
+      answerReplay(lukewarmJournalProbe, pid, 1, Long.MaxValue, Long.MaxValue, 5, events(3L to 5L, None))
+      expectReplayed(actorProbe, 3L to 5L)
+      expectRecoverySuccess(actorProbe, 5)
       getMetadata(pid).futureValue shouldBe Map.empty
+    }
+
+    "locate events in the cold journal when the latest lukewarm event has no metadata" in new Setup(this) {
+      // e.g. written by the plain journal after a rollback
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 12, Some(event(12, Instant.now(), None)))
+      answerProbe(coldJournalProbe, pid, 5, Some(event(5, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, Long.MaxValue, Long.MaxValue, 12, events(6L to 12L, None))
+      expectReplayed(actorProbe, 1L to 12L)
+      expectRecoverySuccess(actorProbe, 12)
+      getMetadata(pid).futureValue shouldBe Map(0 -> 5L)
+    }
+
+    "locate events in the cold journal when the latest lukewarm event is deleted" in new Setup(this) {
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 12, None)
+      answerProbe(coldJournalProbe, pid, 5, Some(event(5, Instant.now(), None)))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, Long.MaxValue, Long.MaxValue, 12, events(6L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 12)
+    }
+
+    "fail recovery when an older journal has higher sequence numbers than the newest" in new Setup(this) {
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(lukewarmJournalProbe, pid, 3, Some(event(3, Instant.now(), None)))
+      LoggingTestKit.error(s"Inconsistent sequence numbers across journals for [$pid]").expect {
+        answerProbe(coldJournalProbe, pid, 5, Some(event(5, Instant.now(), None)))
+      }
+      actorProbe.expectMsgType[JournalProtocol.ReplayMessagesFailure]
     }
   }
 }
@@ -945,8 +669,8 @@ class ThreeJournalReplaySpec
     with AnyWordSpecLike
     with BeforeAndAfterEach
     with LogCapturing
-    with TestData {
-  import ProbeOps._
+    with TestData
+    with JournalAnswers {
   import ReplaySpec._
 
   implicit val classicSystem: akka.actor.ActorSystem = system.classicSystem
@@ -954,6 +678,9 @@ class ThreeJournalReplaySpec
   val coldJournalProbe = TestProbeJournal.getProbe("replay-spec-cold-journal")
   val lukewarmJournalProbe = TestProbeJournal.getProbe("replay-spec-lukewarm-journal")
   val hotJournalProbe = TestProbeJournal.getProbe("replay-spec-hot-journal")
+
+  private val coldMeta = Some(MultiJournalMetadata(Map(0 -> 5L)))
+  private val hotMeta = Some(MultiJournalMetadata(Map(0 -> 5L, 1 -> 10L)))
 
   def getMetadata(pid: String): Future[Map[Int, Long]] = {
     val promise = Promise[Map[Int, Long]]()
@@ -971,270 +698,190 @@ class ThreeJournalReplaySpec
   "MultiJournal (history shifts across three journals)" should {
     "replay across both journal boundaries" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 15
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((11 to 15).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
-      }
-
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 6
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((1 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (1 to 15).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
+      answerProbe(hotJournalProbe, pid, 15, Some(event(15, Instant.now(), hotMeta)))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, 10, Long.MaxValue, 10, events(6L to 10L, coldMeta))
+      answerReplay(hotJournalProbe, pid, 11, Long.MaxValue, Long.MaxValue, 15, events(11L to 15L, hotMeta))
+      expectReplayed(actorProbe, 1L to 15L)
+      expectRecoverySuccess(actorProbe, 15)
       getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
     }
 
     "replay from a snapshot before both journal boundaries" in new Setup(this) {
       journal ! replayMessagesReq(4, Long.MaxValue, Long.MaxValue)
-      hotJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 3
-        rhsn.promise.success(15)
-      }
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 4
-        rm.toSequenceNr shouldBe 15
-        rm.promise.success((11 to 15).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
-      }
-
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 5
-        rhsn.promise.success(10)
-      }
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 6
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      coldJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 3
-        rhsn.promise.success(5)
-      }
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 4
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((4 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (4 to 15).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
+      answerProbe(hotJournalProbe, pid, 15, Some(event(15, Instant.now(), hotMeta)))
+      answerReplay(coldJournalProbe, pid, 4, 5, Long.MaxValue, 5, events(4L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, 10, Long.MaxValue, 10, events(6L to 10L, coldMeta))
+      answerReplay(hotJournalProbe, pid, 11, Long.MaxValue, Long.MaxValue, 15, events(11L to 15L, hotMeta))
+      expectReplayed(actorProbe, 4L to 15L)
+      expectRecoverySuccess(actorProbe, 15)
     }
 
-    "use metadata to replay only from the relevant cooler journal" in new Setup(this) {
+    "use metadata to replay only from the relevant journal" in new Setup(this) {
       journal ! replayMessagesReq(7, 9, Long.MaxValue)
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 7
-        rm.toSequenceNr shouldBe 9
-        rm.promise.success(Nil)
-      }
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 15
-        rm.max shouldBe 1
-        rm.promise.success(Seq(event(15, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
-      }
-
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReadHighestSeqNr] { rhsn =>
-        rhsn.fromSequenceNr shouldBe 6
-        rhsn.promise.success(10)
-      }
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 7
-        rm.toSequenceNr shouldBe 9
-        rm.promise.success((7 to 9).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      (7 to 9).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
-    }
-
-    "support bounded replays across both journal boundaries" in new Setup(this) {
-      journal ! replayMessagesReq(3, 13, 11)
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 3
-        rm.toSequenceNr shouldBe 13
-        rm.max shouldBe 11
-        rm.promise.success((11 to 13).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
-      }
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe -1
-        rm.toSequenceNr shouldBe 15
-        rm.max shouldBe 1
-        rm.promise.success(Seq(event(15, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
-      }
-
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 6
-        rm.toSequenceNr shouldBe 10
-        rm.max shouldBe 11
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-      }
-
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 3
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe 11
-        rm.promise.success((3 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (3 to 13).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
-      getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
+      answerProbe(hotJournalProbe, pid, 15, Some(event(15, Instant.now(), hotMeta)))
+      answerReplay(lukewarmJournalProbe, pid, 7, 9, Long.MaxValue, 10, events(7L to 9L, coldMeta))
+      expectReplayed(actorProbe, 7L to 9L)
+      expectRecoverySuccess(actorProbe, 15)
     }
 
     "replay hot events when the start of history is deleted/expired and the cooler journals have no events" in new Setup(
       this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 5
-        // events 1 and 2 were deleted/expired
-        rm.promise.success((3 to 5).map(event(_, Instant.now(), Some(MultiJournalMetadata.Empty))))
-      }
-
-      // no events, so the journal doesn't get a ReplayMessages
-      lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(0)
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(0)
-
-      (3 to 5).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 5
+      answerProbe(hotJournalProbe, pid, 5, Some(event(5, Instant.now(), Some(MultiJournalMetadata.Empty))))
+      answerReplay(hotJournalProbe, pid, 1, Long.MaxValue, Long.MaxValue, 5, events(3L to 5L, None))
+      expectReplayed(actorProbe, 3L to 5L)
+      expectRecoverySuccess(actorProbe, 5)
       getMetadata(pid).futureValue shouldBe Map.empty
     }
 
-    "bound the cold replay by the earliest buffered event when the lukewarm journal has no events" in new Setup(this) {
+    "skip the lukewarm journal when it has no events" in new Setup(this) {
       journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
-      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 10
-        // pid was idle while the lukewarm journal was hot
-        rm.promise.success((6 to 10).map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 5))))))
-      }
-
-      // cold journal reports events beyond the buffered hot events (e.g. events 6 and 7 were copied there):
-      // the replay must still stop before the earliest buffered event
-      coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(7)
-      coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-        rm.fromSequenceNr shouldBe 1
-        rm.toSequenceNr shouldBe 5
-        rm.max shouldBe Long.MaxValue
-        rm.promise.success((1 to 5).map(event(_, Instant.now(), None)))
-      }
-
-      (1 to 10).foreach { seqNr =>
-        actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-          replayed.persistent.sequenceNr shouldBe seqNr
-          replayed.persistent.metadata shouldBe empty
-        }
-      }
-      actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 10
+      // pid was idle while the lukewarm journal was hot
+      val meta = Some(MultiJournalMetadata(Map(0 -> 5L, 1 -> 5L)))
+      answerProbe(hotJournalProbe, pid, 10, Some(event(10, Instant.now(), meta)))
+      // even if the cold journal had events beyond 5 (e.g. copied there), the replay stops at 5
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 7, events(1L to 5L, None))
+      answerReplay(hotJournalProbe, pid, 6, Long.MaxValue, Long.MaxValue, 10, events(6L to 10L, meta))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
       getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 5L)
     }
 
+    // Long.MaxValue means unbounded, so is passed on as is
+    def remainingAfter(max: Long, delivered: Int): Long = if (max == Long.MaxValue) max else max - delivered
+
     // replaying 3 to 13: events 3-5 are in cold, 6-10 in lukewarm, 11-13 (of 15) in hot
-    Seq(4L, 10L, 11L, Long.MaxValue).foreach { max =>
+    Seq(2L, 4L, 8L, 11L, Long.MaxValue).foreach { max =>
       s"limit bounded replays across both journal boundaries to max [$max]" in new Setup(this) {
-        val expected = (3L to 13L).take(max.min(Int.MaxValue).toInt)
-
         journal ! replayMessagesReq(3, 13, max)
-        hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-        hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-          rm.fromSequenceNr shouldBe 3
-          rm.toSequenceNr shouldBe 13
-          rm.max shouldBe max
-          rm.promise.success(
-            (11 to 13)
-              .take(max.min(Int.MaxValue).toInt)
-              .map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
+        answerProbe(hotJournalProbe, pid, 15, Some(event(15, Instant.now(), hotMeta)))
+
+        val cold = (3L to 5L).take(max.min(Int.MaxValue).toInt)
+        answerReplay(coldJournalProbe, pid, 3, 5, max, 5, events(cold, None))
+        var left = remainingAfter(max, cold.size)
+        if (left > 0) {
+          val lukewarm = (6L to 10L).take(left.min(Int.MaxValue).toInt)
+          answerReplay(lukewarmJournalProbe, pid, 6, 10, left, 10, events(lukewarm, coldMeta))
+          left = remainingAfter(left, lukewarm.size)
         }
-        hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(15)
-        hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-          rm.fromSequenceNr shouldBe -1
-          rm.toSequenceNr shouldBe 15
-          rm.max shouldBe 1
-          rm.promise.success(Seq(event(15, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5, 1 -> 10))))))
+        if (left > 0) {
+          val hot = (11L to 13L).take(left.min(Int.MaxValue).toInt)
+          answerReplay(hotJournalProbe, pid, 11, 13, left, 15, events(hot, hotMeta))
         }
 
-        lukewarmJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(10)
-        lukewarmJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-          rm.fromSequenceNr shouldBe 6
-          rm.toSequenceNr shouldBe 10
-          rm.max shouldBe max
-          rm.promise.success(
-            (6 to 10)
-              .take(max.min(Int.MaxValue).toInt)
-              .map(event(_, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
-        }
-
-        coldJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(5)
-        coldJournalProbe.asserting[TestProbeJournal.ReplayMessages] { rm =>
-          rm.fromSequenceNr shouldBe 3
-          rm.toSequenceNr shouldBe 5
-          rm.max shouldBe max
-          rm.promise.success((3 to 5).take(max.min(Int.MaxValue).toInt).map(event(_, Instant.now(), None)))
-        }
-
-        expected.foreach { seqNr =>
-          actorProbe.asserting[JournalProtocol.ReplayedMessage] { replayed =>
-            replayed.persistent.sequenceNr shouldBe seqNr
-            replayed.persistent.metadata shouldBe empty
-          }
-        }
-        actorProbe.expectMsgType[JournalProtocol.RecoverySuccess].highestSequenceNr shouldBe 15
-        getMetadata(pid).futureValue shouldBe Map(0 -> 5L, 1 -> 10L)
+        expectReplayed(actorProbe, (3L to 13L).take(max.min(Int.MaxValue).toInt))
+        expectRecoverySuccess(actorProbe, 15)
       }
+    }
+  }
+}
+
+class ReadOnlyTailSpec
+    extends ScalaTestWithActorTestKit(ReplaySpec.ThreeJournalReadOnlyTailConfig)
+    with AnyWordSpecLike
+    with BeforeAndAfterEach
+    with LogCapturing
+    with TestData
+    with JournalAnswers {
+  import ProbeOps._
+  import ReplaySpec._
+
+  implicit val classicSystem: akka.actor.ActorSystem = system.classicSystem
+  val journal = Persistence(system).journalFor("akka.persistence.multi-journal")
+  val coldJournalProbe = TestProbeJournal.getProbe("replay-spec-cold-journal")
+  val lukewarmJournalProbe = TestProbeJournal.getProbe("replay-spec-lukewarm-journal")
+  val hotJournalProbe = TestProbeJournal.getProbe("replay-spec-hot-journal")
+
+  override def afterEach(): Unit = {
+    super.afterEach()
+    coldJournalProbe.expectNoMessage(10.millis)
+    lukewarmJournalProbe.expectNoMessage(10.millis)
+    hotJournalProbe.expectNoMessage(10.millis)
+  }
+
+  def write(setup: Setup, seqNr: Long): Unit =
+    journal ! JournalProtocol.WriteMessages(
+      Seq(AtomicWrite(setup.event(seqNr, Instant.now(), None))),
+      setup.actorProbe.ref,
+      1)
+
+  private def expectWrite(
+      journalProbe: TypedTestProbe[TestProbeJournal.Invocation],
+      seqNr: Long,
+      metadata: MultiJournalMetadata): Unit = {
+    journalProbe.asserting[TestProbeJournal.WriteMessages] { w =>
+      val written = w.messages.flatMap(_.payload)
+      written.map(_.sequenceNr) shouldBe Seq(seqNr)
+      written.head.metadata shouldBe Some(metadata)
+      w.promise.success(Nil)
+    }
+  }
+
+  "MultiJournal with a read-only newest journal" should {
+    "write new events to the newest writable journal" in new Setup(this) {
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(hotJournalProbe, pid, 0, None)
+      answerProbe(
+        lukewarmJournalProbe,
+        pid,
+        10,
+        Some(event(10, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5))))))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, Long.MaxValue, Long.MaxValue, 10, events(6L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
+
+      write(this, 11)
+      expectWrite(lukewarmJournalProbe, 11, MultiJournalMetadata(Map(0 -> 5L)))
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+    }
+
+    "write new events for a new persistence ID to the newest writable journal" in new Setup(this) {
+      write(this, 1)
+      answerProbe(hotJournalProbe, pid, 0, None)
+      answerProbe(lukewarmJournalProbe, pid, 0, None)
+      answerProbe(coldJournalProbe, pid, 0, None)
+      expectWrite(lukewarmJournalProbe, 1, MultiJournalMetadata.Empty)
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+    }
+
+    "keep writing to the read-only journal for a persistence ID which already has events there" in new Setup(this) {
+      // written by a node which no longer has the journal as read-only
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      val hotMeta = Some(MultiJournalMetadata(Map(0 -> 5L, 1 -> 10L)))
+      answerProbe(hotJournalProbe, pid, 12, Some(event(12, Instant.now(), hotMeta)))
+      answerReplay(coldJournalProbe, pid, 1, 5, Long.MaxValue, 5, events(1L to 5L, None))
+      answerReplay(lukewarmJournalProbe, pid, 6, 10, Long.MaxValue, 10, events(6L to 10L, None))
+      answerReplay(hotJournalProbe, pid, 11, Long.MaxValue, Long.MaxValue, 12, events(11L to 12L, hotMeta))
+      expectReplayed(actorProbe, 1L to 12L)
+      expectRecoverySuccess(actorProbe, 12)
+
+      write(this, 13)
+      expectWrite(hotJournalProbe, 13, MultiJournalMetadata(Map(0 -> 5L, 1 -> 10L)))
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+    }
+
+    "locate the events again on replay, rather than writing where a cached layout says" in new Setup(this) {
+      // first incarnation: events only in the lukewarm journal
+      journal ! replayMessagesReq(1, Long.MaxValue, Long.MaxValue)
+      answerProbe(hotJournalProbe, pid, 0, None)
+      answerProbe(lukewarmJournalProbe, pid, 10, Some(event(10, Instant.now(), Some(MultiJournalMetadata.Empty))))
+      answerReplay(lukewarmJournalProbe, pid, 1, Long.MaxValue, Long.MaxValue, 10, events(1L to 10L, None))
+      expectReplayed(actorProbe, 1L to 10L)
+      expectRecoverySuccess(actorProbe, 10)
+
+      // meanwhile, on a node without the read-only tail, events 11 and 12 went to the hot journal
+      val hotMeta = Some(MultiJournalMetadata(Map(1 -> 10L)))
+      journal ! replayMessagesReq(11, Long.MaxValue, Long.MaxValue)
+      answerProbe(hotJournalProbe, pid, 12, Some(event(12, Instant.now(), hotMeta)))
+      answerReplay(hotJournalProbe, pid, 11, Long.MaxValue, Long.MaxValue, 12, events(11L to 12L, hotMeta))
+      expectReplayed(actorProbe, 11L to 12L)
+      expectRecoverySuccess(actorProbe, 12)
+
+      write(this, 13)
+      expectWrite(hotJournalProbe, 13, MultiJournalMetadata(Map(1 -> 10L)))
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
     }
   }
 }

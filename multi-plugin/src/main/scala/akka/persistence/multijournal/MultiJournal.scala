@@ -53,18 +53,73 @@ private[multijournal] object MultiJournal {
 
   private final class PerPidHandle(val ref: ActorRef, var lastAccess: Instant)
 
-  def perPidHandle(pid: String, idleTimeout: FiniteDuration, journals: Map[Int, ActorRef]): Props =
-    Props(new PerPidActor(pid, idleTimeout, journals))
+  def perPidHandle(
+      pid: String,
+      idleTimeout: FiniteDuration,
+      journals: Map[Int, ActorRef],
+      defaultWriteJournalId: Int): Props =
+    Props(new PerPidActor(pid, idleTimeout, journals, defaultWriteJournalId))
 
-  private final class PerPidActor(val pid: String, idleTimeout: FiniteDuration, val journals: Map[Int, ActorRef])
+  /**
+   * Where the events for one persistence ID are.
+   *
+   * @param writeJournalId
+   *   the journal new events are written to: the newest journal holding events for the persistence ID, but never older
+   *   than the default write journal (journals newer than that are the read-only tail)
+   * @param metadata
+   *   the highest sequence number in each journal older than the write journal; this is stored with each written event
+   * @param highestSeqNr
+   *   the highest sequence number in any journal
+   */
+  private final case class EntityLayout(writeJournalId: Int, metadata: MultiJournalMetadata, highestSeqNr: Long) {
+
+    /** The highest sequence number in the given journal or any older journal */
+    def upperBound(journalId: Int): Long =
+      if (journalId >= writeJournalId) highestSeqNr
+      else
+        metadata.get(journalId).getOrElse {
+          // a journal newer than the newest one in the metadata has no events, so carries its predecessor's value;
+          // a journal older than the oldest one in the metadata has no events
+          if (!metadata.isEmpty && journalId > metadata.bounds._2) metadata.maxSeqNrKnown.get else 0L
+        }
+
+    def lowerBound(journalId: Int): Long = if (journalId <= 0) 0L else upperBound(journalId - 1)
+
+    def hasEvents(journalId: Int): Boolean = upperBound(journalId) > lowerBound(journalId)
+
+    /** The configured journals which hold events, oldest first */
+    def journalsWithEvents(journalIds: Range): Vector[Int] =
+      journalIds.iterator.filter(id => id <= writeJournalId && hasEvents(id)).toVector
+
+    /** The journal holding the given sequence number, if any */
+    def journalFor(seqNr: Long, journalIds: Range): Option[Int] =
+      if (seqNr < 1 || seqNr > highestSeqNr) None
+      else journalsWithEvents(journalIds).find(id => upperBound(id) >= seqNr)
+
+    def legs(fromSequenceNr: Long, toSequenceNr: Long, journalIds: Range): Vector[ReplayLeg] =
+      journalsWithEvents(journalIds).flatMap { id =>
+        val from = math.max(fromSequenceNr, lowerBound(id) + 1)
+        val to = math.min(toSequenceNr, upperBound(id))
+        if (from <= to) Some(ReplayLeg(id, from, to)) else None
+      }
+  }
+
+  private final case class ReplayLeg(journalId: Int, fromSequenceNr: Long, toSequenceNr: Long)
+
+  private final class PerPidActor(
+      val pid: String,
+      idleTimeout: FiniteDuration,
+      val journals: Map[Int, ActorRef],
+      val defaultWriteJournalId: Int)
       extends Actor
       with ActorLogging
       with RequiresMessageQueue[DequeBasedMessageQueueSemantics]
       with StashFactory {
     // assumed that journals is non-empty, gapless, and all actors in it are actual tell-able actors
     // spawners of this actor need to validate that
-    val (hotJournalId, hotJournal) = journals.maxBy(_._1)
-    val (minJournalId, _) = journals.minBy(_._1)
+    val maxJournalId: Int = journals.keys.max
+    val minJournalId: Int = journals.keys.min
+    val journalIds: Range = minJournalId to maxJournalId
 
     context.setReceiveTimeout(idleTimeout)
 
@@ -80,7 +135,7 @@ private[multijournal] object MultiJournal {
       case GetMetadata(`pid`, promise) =>
         // NB: does not attempt to reconcile or retrieve metadata: solely for introspection in tests
         if (currentAction.isEmpty) {
-          promise.trySuccess(metadata.fold(Map.empty[Int, Long])(_.toMap))
+          promise.trySuccess(layout.fold(Map.empty[Int, Long])(_.metadata.toMap))
         } else {
           waitingForMetadata = waitingForMetadata.incl(promise)
         }
@@ -96,15 +151,13 @@ private[multijournal] object MultiJournal {
         pendingPromises = pendingPromises.excl(promise)
         if (!promise.isCompleted) context.parent ! DeferredByDrain(pid, cmd)
 
-      case r @ ReplayMessages(fromSequenceNr, toSequenceNr, max, _, maxSeqNrPromise) =>
+      case r @ ReplayMessages(_, _, _, _, maxSeqNrPromise) =>
         pendingPromises = pendingPromises.incl(maxSeqNrPromise)
         if (currentAction.isEmpty) {
-          // we always recover from the hot journal first, since we need to get the max-seqNr and the latest metadata
-          hotJournal ! JournalProtocol.ReplayMessages(fromSequenceNr, toSequenceNr, max, pid, self)
-          transitionTo(
-            Some(
-              if (hotJournalId == minJournalId) new ReplayingFromOnly(r)
-              else new ReplayingFromHot(r)))
+          // A replay always locates the events afresh: the persistent actor may have written elsewhere (e.g. on another
+          // node) since we cached the layout, and a write after this replay must go where the latest events are
+          layout = None
+          startLocating(r)
         } else {
           pendingReplay.foreach { pending =>
             // later replay supersedes current replay
@@ -141,6 +194,9 @@ private[multijournal] object MultiJournal {
         if (currentAction.isEmpty) startWrite(w)
         else pendingWrites = pendingWrites :+ w
 
+      case _: JournalProtocol.Response =>
+      // late replies from a journal, e.g. the per-message failures after a WriteMessagesFailed
+
       case ootb =>
         log.info(
           "Out-of-the-blue message for per-pid actor [{}]: message class={}, sender={}",
@@ -155,8 +211,9 @@ private[multijournal] object MultiJournal {
       val nextBehavior = next match {
         case None =>
           if (waitingForMetadata.nonEmpty) {
-            val metaMap = metadata.fold(Map.empty[Int, Long])(_.toMap)
+            val metaMap = layout.fold(Map.empty[Int, Long])(_.metadata.toMap)
             waitingForMetadata.foreach(_.trySuccess(metaMap))
+            waitingForMetadata = Set.empty
           }
 
           if (pendingReplay.nonEmpty || pendingWrites.nonEmpty) {
@@ -182,7 +239,7 @@ private[multijournal] object MultiJournal {
     // these vars may be accessed by the current-action behaviors
     /** Promises we have received but not completed... must fail them if the actor stops */
     var pendingPromises: Set[Promise[_]] = Set.empty
-    var metadata: Option[MultiJournalMetadata] = None
+    var layout: Option[EntityLayout] = None
     var waitingForMetadata: Set[Promise[Map[Int, Long]]] = Set.empty
     val instanceId: Int = ThreadLocalRandom.current().nextInt()
     var draining: Boolean = false
@@ -200,13 +257,6 @@ private[multijournal] object MultiJournal {
     // writes and deletes, run in arrival order
     private var pendingWrites: Vector[WriteOp] = Vector.empty
 
-    def admissibleMetaMap(m: MultiJournalMetadata, maxAllowed: Int): Map[Int, Long] =
-      m.toMap.filter { case (id, _) => id < maxAllowed }
-
-    /** As admissibleMetaMap, but avoids allocating when there's nothing to remove */
-    def admissibleMetadata(m: MultiJournalMetadata, maxAllowed: Int): MultiJournalMetadata =
-      if (m.bounds._2 < maxAllowed) m else MultiJournalMetadata(admissibleMetaMap(m, maxAllowed))
-
     def succeed[T](promise: Promise[T], value: T): Unit = {
       promise.trySuccess(value)
       pendingPromises = pendingPromises.excl(promise)
@@ -219,48 +269,76 @@ private[multijournal] object MultiJournal {
 
     def failAndTransition(promise: Promise[_], ex: Throwable): Unit = {
       fail(promise, ex)
-      metadata = None
+      layout = None
       transitionTo(None)
     }
 
     def failAndDrain(promise: Promise[_], ex: Throwable): Unit = {
       fail(promise, ex)
+      layout = None
       drainThenStop()
     }
 
+    def probe(journalId: Int): Unit =
+      journals(journalId) ! JournalProtocol.ReplayMessages(-1, Long.MaxValue, 1, pid, self)
+
+    def startLocating(cmd: PerPidCommand): Unit = {
+      probe(maxJournalId)
+      transitionTo(Some(new Locating(cmd, maxJournalId, SortedMap.empty, None)))
+    }
+
     def startWrite(cmd: WriteOp): Unit =
-      if (metadata.isEmpty) {
-        hotJournal ! JournalProtocol.ReplayMessages(-1, Long.MaxValue, 1, pid, self)
-        transitionTo(Some(new RecoveringMetadataForWrite(cmd, minJournalId to hotJournalId)))
-      } else transitionTo(nextActionForWrite(cmd))
+      layout match {
+        case None    => startLocating(cmd)
+        case Some(l) => transitionTo(nextAction(cmd, l, None))
+      }
 
-    def nextActionForWrite(cmd: WriteOp): Option[CurrentAction] =
+    /**
+     * What to do for the command once the layout is known.
+     *
+     * @param latestEvent
+     *   the latest event in the newest journal holding events, if the layout was just located
+     */
+    def nextAction(cmd: PerPidCommand, l: EntityLayout, latestEvent: Option[PersistentRepr]): Option[CurrentAction] =
       cmd match {
-        case d @ DeleteMessagesTo(toSequenceNr, _) =>
-          metadata match {
-            case Some(m) =>
-              m.locateSequenceNr(toSequenceNr) match {
-                case Some(id) if id >= minJournalId =>
-                  Some(new DeletingEvents(d, minJournalId to id))
+        case w: WriteMessages => Some(new WritingEvents(w, l))
 
-                case None if m.maxSeqNrKnown.exists(_ < toSequenceNr) =>
-                  Some(new DeletingEvents(d, minJournalId to hotJournalId))
+        case d @ DeleteMessagesTo(toSequenceNr, promise) =>
+          val targets = l.journalsWithEvents(journalIds).filter(id => l.lowerBound(id) < toSequenceNr)
+          if (targets.isEmpty) {
+            // no-op: we don't have any events up to toSequenceNr
+            succeed(promise, ())
+            None
+          } else Some(new DeletingEvents(d, targets))
 
-                case None if m.isEmpty && toSequenceNr > 0 =>
-                  Some(new DeletingEvents(d, hotJournalId to hotJournalId))
+        case r: ReplayMessages =>
+          val highest = l.highestSeqNr
+          if (r.toSequenceNr <= 0 || r.max <= 0) {
+            succeed(r.maxSeqNrPromise, highest)
+            None
+          } else if (r.isReplayOnlyLast) {
+            if (r.toSequenceNr >= highest) {
+              // the latest event is the one we found when locating (none if it was deleted)
+              latestEvent.foreach(repr => r.callback(stripMultiJournalMetadata(repr)._1))
+              succeed(r.maxSeqNrPromise, highest)
+              None
+            } else
+              l.journalFor(r.toSequenceNr, journalIds) match {
+                case Some(journalId) =>
+                  journals(journalId) ! JournalProtocol.ReplayMessages(-1, r.toSequenceNr, 1, pid, self)
+                  Some(new ReplayingLast(r, highest))
 
-                case _ =>
-                  // no-op: we don't have any events up to toSequenceNr
-                  succeed(d.promise, ())
+                case None =>
+                  succeed(r.maxSeqNrPromise, highest)
                   None
               }
-
-            case None =>
-              Some(new DeletingEvents(d, minJournalId to hotJournalId))
+          } else {
+            val legs = l.legs(math.max(r.fromSequenceNr, 1L), r.toSequenceNr, journalIds)
+            if (legs.isEmpty) {
+              succeed(r.maxSeqNrPromise, highest)
+              None
+            } else Some(ReplayingLegs.start(this, r, l, legs, r.max))
           }
-
-        case w: WriteMessages =>
-          Some(new WritingEvents(w))
       }
   }
 
@@ -317,44 +395,6 @@ private[multijournal] object MultiJournal {
     def promiseForFailure: Promise[Nothing] = maxSeqNrPromise.asInstanceOf[Promise[Nothing]]
   }
 
-  private final case class ReplayLeg(journalId: Int, fromSequenceNr: Long, toSequenceNr: Long)
-
-  private def metadataDirectedReplay(
-      cmd: ReplayMessages,
-      metadata: MultiJournalMetadata,
-      journalIds: IndexedSeq[Int],
-      effectiveToSequenceNr: Long): Option[Vector[ReplayLeg]] =
-    if (cmd.isMaxSeqNrQuery || cmd.isReplayOnlyLast) None
-    else {
-      val legs = Vector.newBuilder[ReplayLeg]
-      var complete = true
-
-      journalIds.foreach { journalId =>
-        metadata.get(journalId) match {
-          case None => complete = false
-          case Some(upperBound) if cmd.fromSequenceNr <= upperBound =>
-            val lowerBound =
-              // Metadata for journals colder than the configured coldest journal is deliberately stripped.
-              if (journalId == journalIds.head) Some(0L)
-              else metadata.get(journalId - 1)
-
-            lowerBound match {
-              case Some(lower) if lower < Long.MaxValue =>
-                val from = math.max(cmd.fromSequenceNr, lower + 1)
-                val to = math.min(effectiveToSequenceNr, upperBound)
-                if (from <= to) legs += ReplayLeg(journalId, from, to)
-
-              case Some(_) => // no sequence number can be greater than this lower bound
-              case None    => complete = false
-            }
-
-          case Some(_) => // the requested interval starts above this journal's upper bound
-        }
-      }
-
-      if (complete) Some(legs.result()) else None
-    }
-
   private sealed trait WriteOp extends PerPidCommand
 
   private final case class DeleteMessagesTo(toSequenceNr: Long, promise: Promise[Unit]) extends WriteOp {
@@ -371,590 +411,177 @@ private[multijournal] object MultiJournal {
     def behavior(actor: PerPidActor): Actor.Receive
   }
 
-  private def probeMetaOrTransitionTo(
-      actor: PerPidActor)(highestSeqNr: Long, journal: ActorRef, nextActionThunk: () => Option[CurrentAction])(
-      recordProbe: Long => Unit): Unit = {
-    actor.metadata match {
-      case None =>
-        journal ! JournalProtocol.ReplayMessages(-1, Long.MaxValue, 1, actor.pid, actor.self)
-        recordProbe(highestSeqNr)
-
-      case _ => actor.transitionTo(nextActionThunk())
-    }
-  }
-
-  private final class ReplayingFromOnly(_cmd: ReplayMessages) extends CurrentAction {
-    // No cooler journals
-    def behavior(actor: PerPidActor): Actor.Receive = {
-      var reversedMessages: List[PersistentRepr] = Nil
-      // as found on the latest replayed event
-      var latestMetadata: Option[MultiJournalMetadata] = None
-      var probingSeqNr: Option[Long] = None
-      val pid = actor.pid
-      val log = actor.log
-
-      def admissibleLatestMetadata: Option[MultiJournalMetadata] =
-        latestMetadata.map(actor.admissibleMetadata(_, actor.hotJournalId))
-
-      val probeMetaOrTransitionToNone: Long => Unit = probeMetaOrTransitionTo(actor)(_, actor.hotJournal, ThunkNone) {
-        highestSeqNr =>
-          probingSeqNr = Some(highestSeqNr)
-      }
-
-      {
-        case JournalProtocol.ReplayMessagesFailure(cause) =>
-          actor.failAndTransition(promise, cause)
-
-        case JournalProtocol.RecoverySuccess(highSeqNr) if probingSeqNr.nonEmpty =>
-          if (probingSeqNr.contains(highSeqNr)) {
-            actor.metadata = admissibleLatestMetadata.orElse(SomeEmptyMetadata)
-            actor.transitionTo(None)
-          } else {
-            log.error(
-              "Detected competing write for [{}], stopping per-pid actor (expected={}, actual={})",
-              pid,
-              probingSeqNr.get,
-              highSeqNr)
-            actor.failAndDrain(promise, PerPidActorStopping)
-          }
-
-        case JournalProtocol.RecoverySuccess(0) if reversedMessages.nonEmpty =>
-          log.error(
-            "JournalProtocol violation: Per-pid actor for [{}] received messages from the journal but highestSeqNr was 0",
-            pid)
-          actor.failAndTransition(promise, JournalProtocolViolation)
-
-        case JournalProtocol.RecoverySuccess(0) =>
-          actor.metadata = SomeEmptyMetadata
-          actor.succeed(promise, 0L)
-          actor.transitionTo(None)
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isReplayOnlyLast =>
-          if (reversedMessages.drop(1).nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received more messages from the journal than requested",
-              pid)
-            actor.failAndTransition(promise, JournalProtocolViolation)
-          } else {
-            reversedMessages.foreach(_cmd.callback)
-            actor.succeed(promise, highestSeqNr)
-            actor.metadata = admissibleLatestMetadata
-            actor.transitionTo(None)
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isMaxSeqNrQuery =>
-          if (reversedMessages.nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received messages when only requesting highestSeqNr",
-              pid)
-            actor.failAndTransition(promise, JournalProtocolViolation)
-          } else {
-            actor.succeed(promise, highestSeqNr)
-            probeMetaOrTransitionToNone(highestSeqNr)
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) =>
-          if (_cmd.fromSequenceNr > highestSeqNr) {
-            actor.succeed(promise, highestSeqNr)
-            probeMetaOrTransitionToNone(highestSeqNr)
-          } else {
-            reversedMessages.headOption match {
-              case None =>
-                actor.succeed(promise, highestSeqNr)
-
-                if (_cmd.toSequenceNr >= highestSeqNr) {
-                  actor.metadata = SomeEmptyMetadata
-                  actor.transitionTo(None)
-                } else {
-                  probeMetaOrTransitionToNone(highestSeqNr)
-                }
-
-              case Some(repr) =>
-                reversedMessages.reverse.foreach(_cmd.callback)
-                actor.succeed(promise, highestSeqNr)
-                if (repr.sequenceNr == highestSeqNr) {
-                  actor.metadata = admissibleLatestMetadata.orElse(SomeEmptyMetadata)
-                  actor.transitionTo(None)
-                } else probeMetaOrTransitionToNone(highestSeqNr)
-            }
-          }
-
-        case JournalProtocol.ReplayedMessage(repr) =>
-          // when probing, only the probed event matters
-          if (probingSeqNr.forall(_ == repr.sequenceNr)) {
-            val (stripped, meta) = stripMultiJournalMetadata(repr)
-            // missing metadata is OK, since this is (vacuously) the coldest journal as well as the hottest
-            latestMetadata = meta
-            if (probingSeqNr.isEmpty) reversedMessages = stripped :: reversedMessages
-          }
-      }
-    }
-
-    private def promise = _cmd.maxSeqNrPromise
-  }
-
-  private final class ReplayingFromHot(_cmd: ReplayMessages) extends CurrentAction {
-    def behavior(actor: PerPidActor): Actor.Receive = {
-      var reversedMessages: List[PersistentRepr] = Nil
-      // as found on the latest replayed event
-      var latestMetadata: Option[MultiJournalMetadata] = None
-      var probing: Option[(Long, () => Option[CurrentAction])] = None
-      val pid = actor.pid
-      val log = actor.log
-
-      def admissibleLatestMetadata: Option[MultiJournalMetadata] =
-        latestMetadata.map(actor.admissibleMetadata(_, actor.hotJournalId))
-
-      val probeMetaAndThen: (Long, () => Option[CurrentAction]) => Unit = (highestSeqNr, nextActionThunk) =>
-        probeMetaOrTransitionTo(actor)(highestSeqNr, actor.hotJournal, nextActionThunk) { h =>
-          probing = Some(h -> nextActionThunk)
-        }
-
-      val probeMetaAndComplete: Long => Unit = probeMetaAndThen(_, ThunkNone)
-
-      {
-        case JournalProtocol.ReplayMessagesFailure(cause) =>
-          actor.failAndTransition(promise, cause)
-
-        case JournalProtocol.RecoverySuccess(highSeqNr) if probing.nonEmpty =>
-          val (probeSeqNr, next) = probing.get
-          if (probeSeqNr == highSeqNr) {
-            actor.metadata = admissibleLatestMetadata
-            actor.transitionTo(next())
-          } else {
-            log.error(
-              "Detected competing write for [{}], stopping per-pid actor (expected={}, actual={})",
-              pid,
-              probeSeqNr,
-              highSeqNr)
-            actor.failAndDrain(promise, PerPidActorStopping)
-          }
-
-        case JournalProtocol.RecoverySuccess(0) if reversedMessages.nonEmpty =>
-          log.error(
-            "JournalProtocol violation: Per-pid actor for [{}] received messages from the journal but highestSeqNr was 0",
-            pid)
-          actor.failAndTransition(promise, JournalProtocolViolation)
-
-        case JournalProtocol.RecoverySuccess(0) =>
-          actor.transitionTo(transitionToCooler(actor, Nil, 0)())
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isReplayOnlyLast =>
-          if (reversedMessages.drop(1).nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received more messages from the journal than requested",
-              pid)
-            actor.failAndTransition(promise, JournalProtocolViolation)
-          } else {
-            reversedMessages.foreach(_cmd.callback)
-            actor.succeed(promise, highestSeqNr)
-            actor.metadata = admissibleLatestMetadata
-            probeMetaAndComplete(highestSeqNr)
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isMaxSeqNrQuery =>
-          if (reversedMessages.nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received messages when only requesting highestSeqNr",
-              pid)
-            actor.failAndTransition(promise, JournalProtocolViolation)
-          } else {
-            actor.succeed(promise, highestSeqNr)
-            probeMetaAndComplete(highestSeqNr)
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) =>
-          if (_cmd.fromSequenceNr > highestSeqNr) {
-            actor.succeed(promise, highestSeqNr)
-            probeMetaAndComplete(highestSeqNr)
-          } else {
-            reversedMessages.headOption match { // last msg received from journal
-              case None =>
-                if (_cmd.toSequenceNr >= highestSeqNr) {
-                  // if there's actually an event with the highestSeqNr, it would be reversedMessages.head
-                  // we can assume that this means all messages up to and including highestSeqNr were deleted/expired, so no point in
-                  // going to cooler journals or probing
-                  actor.succeed(promise, highestSeqNr)
-                  actor.metadata = SomeEmptyMetadata
-                  actor.transitionTo(None)
-                } else {
-                  // probe meta then transition to next coolest
-                  probeMetaAndThen(highestSeqNr, transitionToCooler(actor, Nil, highestSeqNr))
-                }
-
-              case Some(lastRepr) =>
-                val inOrder = reversedMessages.reverse
-                if (inOrder.head.sequenceNr == _cmd.fromSequenceNr) {
-                  inOrder.foreach(_cmd.callback)
-                  actor.succeed(promise, highestSeqNr)
-
-                  if (lastRepr.sequenceNr == highestSeqNr) {
-                    actor.metadata = admissibleLatestMetadata
-                    actor.transitionTo(None)
-                  } else probeMetaAndComplete(highestSeqNr)
-                } else {
-                  if (lastRepr.sequenceNr == highestSeqNr) {
-                    actor.metadata = admissibleLatestMetadata
-                    // transition to next coolest
-                    actor.transitionTo(transitionToCooler(actor, inOrder, highestSeqNr)())
-                  } else {
-                    // probe meta and then transition to next coolest
-                    probeMetaAndThen(highestSeqNr, transitionToCooler(actor, inOrder, highestSeqNr))
-                  }
-                }
-            }
-          }
-
-        case JournalProtocol.ReplayedMessage(repr) =>
-          // when probing, only the probed event matters
-          if (probing.forall(_._1 == repr.sequenceNr)) {
-            val (stripped, meta) = stripMultiJournalMetadata(repr)
-            if (meta.isEmpty) {
-              log.error(
-                "Detected persisted event missing metadata in hot journal for [{}], at seqNr [{}].  Stopping per-pid actor",
-                pid,
-                repr.sequenceNr)
-              actor.failAndDrain(promise, MissingExpectedMetadata)
-            } else {
-              latestMetadata = meta
-              if (probing.isEmpty) reversedMessages = stripped :: reversedMessages
-            }
-          }
-      }
-    }
-
-    def transitionToCooler(actor: PerPidActor, inOrder: Seq[PersistentRepr], highSeqNr: Long) = () => {
-      val foundMetadata = actor.metadata.exists(!_.isEmpty)
-      val journalRange = actor.minJournalId until actor.hotJournalId
-      val highSeqs = if (highSeqNr > 0) SortedMap(actor.hotJournalId -> highSeqNr) else SortedMap.empty[Int, Long]
-      val effectiveTo = inOrder.headOption.fold(_cmd.toSequenceNr)(_.sequenceNr - 1)
-      val directedReplay = actor.metadata.filterNot(_.isEmpty).flatMap { metadata =>
-        metadataDirectedReplay(_cmd, metadata, journalRange, effectiveTo)
-      }
-
-      directedReplay match {
-        case Some(Vector()) =>
-          inOrder.foreach(_cmd.callback)
-          actor.succeed(promise, highSeqNr)
-          None
-
-        case Some(legs) =>
-          val leg = legs.last
-          actor.journals(leg.journalId) ! JournalProtocol.ReplayMessages(
-            leg.fromSequenceNr,
-            leg.toSequenceNr,
-            _cmd.max,
-            actor.pid,
-            actor.self)
-          Some(new ReplayingFromCool(_cmd, journalRange, Some(legs), Vector(inOrder), highSeqs, foundMetadata))
-
-        case None =>
-          val journalCmd =
-            if (_cmd.isMaxSeqNrQuery || _cmd.isReplayOnlyLast)
-              JournalProtocol.ReplayMessages(_cmd.fromSequenceNr, _cmd.toSequenceNr, _cmd.max, actor.pid, actor.self)
-            else JournalProtocol.ReplayMessages(_cmd.fromSequenceNr, effectiveTo, _cmd.max, actor.pid, actor.self)
-
-          actor.journals(journalRange.last) ! journalCmd
-          Some(new ReplayingFromCool(_cmd, journalRange, None, Vector(inOrder), highSeqs, foundMetadata))
-      }
-    }
-
-    private def promise = _cmd.maxSeqNrPromise
-  }
-
-  private final class ReplayingFromCool(
-      _cmd: ReplayMessages,
-      journals: Range,
-      directedReplay: Option[Vector[ReplayLeg]],
-      replayedInOrder: Vector[Seq[PersistentRepr]],
-      highSeqNrs: SortedMap[Int, Long],
-      foundMetadata: Boolean)
+  /**
+   * Walks from the newest journal to older ones, asking each for its latest event, until finding an event with metadata
+   * (which describes all older journals) or reaching the oldest journal. Events without metadata (e.g. written by the
+   * plain journal, before this plugin was used or after a rollback) just mean that the walk continues.
+   *
+   * @param highs
+   *   the highest sequence number of each journal visited so far which has events
+   * @param newest
+   *   the newest journal with events found so far, with its highest sequence number and latest (non-deleted) event
+   */
+  private final class Locating(
+      cmd: PerPidCommand,
+      journalId: Int,
+      highs: SortedMap[Int, Long],
+      newest: Option[(Int, Long, Option[PersistentRepr])])
       extends CurrentAction {
     def behavior(actor: PerPidActor): Actor.Receive = {
-      var reversedMessages: List[PersistentRepr] = Nil
-      // as found on the latest replayed event
-      var latestMetadata: Option[MultiJournalMetadata] = None
-      var probing: Option[(Long, () => Option[CurrentAction])] = None
-      val pid = actor.pid
-      val log = actor.log
-      val isColdestJournal = currentJournal == actor.minJournalId
+      var latest: Option[PersistentRepr] = None
 
-      def admissibleLatestMetadata: Option[MultiJournalMetadata] =
-        latestMetadata.map { m =>
-          MultiJournalMetadata(actor.admissibleMetaMap(m, currentJournal) ++ highSeqNrs.removed(actor.hotJournalId))
-        }
+      {
+        case JournalProtocol.ReplayMessagesFailure(cause) =>
+          actor.failAndTransition(cmd.promiseForFailure, cause)
 
-      val probeMetaAndThen: (Long, () => Option[CurrentAction]) => Unit = (highestSeqNr, nextActionThunk) =>
-        probeMetaOrTransitionTo(actor)(highestSeqNr, actor.journals(currentJournal), nextActionThunk) { h =>
-          probing = Some(h -> nextActionThunk)
-        }
+        case JournalProtocol.ReplayedMessage(repr) =>
+          if (latest.isEmpty) latest = Some(repr)
+          else protocolViolation(actor, "received more messages from the journal than requested")
 
-      val probeMetaOrTransitionToNone: Long => Unit = probeMetaAndThen(_, ThunkNone)
+        case JournalProtocol.RecoverySuccess(0) if latest.nonEmpty =>
+          protocolViolation(actor, "received messages from the journal but highestSeqNr was 0")
+
+        case JournalProtocol.RecoverySuccess(highestSeqNr) =>
+          val nextNewest =
+            if (newest.isEmpty && highestSeqNr > 0) Some((journalId, highestSeqNr, latest)) else newest
+          val nextHighs = if (highestSeqNr > 0) highs.updated(journalId, highestSeqNr) else highs
+          val metadata = latest.flatMap(stripMultiJournalMetadata(_)._2)
+
+          if (metadata.nonEmpty || journalId == actor.minJournalId) {
+            located(actor, metadata, nextHighs, nextNewest)
+          } else {
+            actor.probe(journalId - 1)
+            actor.transitionTo(Some(new Locating(cmd, journalId - 1, nextHighs, nextNewest)))
+          }
+      }
+    }
+
+    private def located(
+        actor: PerPidActor,
+        metadataFromEvent: Option[MultiJournalMetadata],
+        highs: SortedMap[Int, Long],
+        newest: Option[(Int, Long, Option[PersistentRepr])]): Unit = {
+      val writeJournalId = newest.fold(actor.defaultWriteJournalId)(n => math.max(n._1, actor.defaultWriteJournalId))
+      // metadata on an event in this journal describes the older journals
+      val olderJournals = metadataFromEvent.fold(Map.empty[Int, Long])(_.toMap.filter(_._1 < journalId))
+      val highestSeqNr = newest.fold(0L)(_._2)
+      // the newest journal with events must hold the highest sequence number, or we would reuse sequence numbers
+      Try(MultiJournalMetadata(olderJournals ++ highs.filter(_._1 < writeJournalId)))
+        .filter(_.maxSeqNrKnown.forall(_ <= highestSeqNr)) match {
+        case Success(metadata) =>
+          val l = EntityLayout(writeJournalId, metadata, highestSeqNr)
+          actor.layout = Some(l)
+          actor.transitionTo(actor.nextAction(cmd, l, newest.flatMap(_._3)))
+
+        case Failure(_) =>
+          actor.log.error(
+            "Inconsistent sequence numbers across journals for [{}]: metadata [{}], highest per journal [{}]",
+            actor.pid,
+            olderJournals,
+            highs)
+          actor.failAndTransition(cmd.promiseForFailure, InconsistentJournals)
+      }
+    }
+
+    private def protocolViolation(actor: PerPidActor, detail: String): Unit = {
+      actor.log.error("JournalProtocol violation: Per-pid actor for [{}] {}", actor.pid, detail)
+      actor.failAndTransition(cmd.promiseForFailure, JournalProtocolViolation)
+    }
+  }
+
+  /** Replays the journals holding the requested events, oldest first, passing each event on as it arrives */
+  private final class ReplayingLegs(cmd: ReplayMessages, layout: EntityLayout, legs: Vector[ReplayLeg], remaining: Long)
+      extends CurrentAction {
+    def behavior(actor: PerPidActor): Actor.Receive = {
+      val leg = legs.head
+      var left = remaining
+      var lastSeqNr = leg.fromSequenceNr - 1
 
       {
         case JournalProtocol.ReplayMessagesFailure(cause) =>
           actor.failAndTransition(promise, cause)
 
-        case JournalProtocol.RecoverySuccess(highSeqNr) if probing.nonEmpty =>
-          val (probeSeqNr, next) = probing.get
-          if (probeSeqNr == highSeqNr) {
-            actor.metadata =
-              admissibleLatestMetadata.orElse(SomeEmptyMetadata).map(_.updated(currentJournal, highSeqNr))
-            actor.transitionTo(next())
-          } else {
-            log.error(
-              "Detected competing write for [{}], stopping per-pid actor (expected={}, actual={})",
-              pid,
-              probeSeqNr,
-              highSeqNr)
-            actor.failAndDrain(promise, PerPidActorStopping)
-          }
-
-        case JournalProtocol.RecoverySuccess(0) if reversedMessages.nonEmpty =>
-          log.error(
-            "JournalProtocol violation: Per-pid actor for [{}] received messages from the journal but highestSeqNr was 0",
-            pid)
-          actor.failAndTransition(promise, JournalProtocolViolation)
-
-        case JournalProtocol.RecoverySuccess(0) =>
-          if (isColdestJournal) {
-            if (!foundMetadata) {
-              actor.metadata = Some(MultiJournalMetadata(highSeqNrs.removed(actor.hotJournalId)))
-            }
-            replayedInOrder.iterator.flatten.foreach(_cmd.callback)
-            val highestSeqNr = if (highSeqNrs.isEmpty) 0L else highSeqNrs.last._2
-            actor.succeed(promise, highestSeqNr)
-            actor.transitionTo(None)
-          } else {
-            actor.transitionTo(transitionToCooler(actor, Nil, 0)())
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isReplayOnlyLast =>
-          if (reversedMessages.drop(1).nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received more messages from the journal than requested",
-              pid)
+        case JournalProtocol.ReplayedMessage(repr) =>
+          if (repr.sequenceNr <= lastSeqNr || repr.sequenceNr > leg.toSequenceNr || left <= 0) {
+            actor.log.error(
+              "JournalProtocol violation: Per-pid actor for [{}] received an unexpected event [{}] from journal [{}]",
+              actor.pid,
+              repr.sequenceNr,
+              leg.journalId)
             actor.failAndTransition(promise, JournalProtocolViolation)
           } else {
-            reversedMessages.foreach(_cmd.callback)
-            actor.succeed(promise, highestSeqNr)
-            if (!foundMetadata) {
-              actor.metadata =
-                admissibleLatestMetadata.orElse(SomeEmptyMetadata).map(_.updated(currentJournal, highestSeqNr))
-            }
-            actor.transitionTo(None)
-          }
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) if _cmd.isMaxSeqNrQuery =>
-          if (reversedMessages.nonEmpty) {
-            log.error(
-              "JournalProtocol violation: Per-pid actor for [{}] received messages when only requesting highestSeqNr",
-              pid)
-            actor.failAndTransition(promise, JournalProtocolViolation)
-          } else {
-            actor.succeed(promise, highestSeqNr)
-            if (!foundMetadata) {
-              probeMetaOrTransitionToNone(highestSeqNr)
-            } else actor.transitionTo(None)
+            lastSeqNr = repr.sequenceNr
+            if (left != Long.MaxValue) left -= 1 // Long.MaxValue means unbounded
+            cmd.callback(stripMultiJournalMetadata(repr)._1)
           }
 
         case JournalProtocol.RecoverySuccess(highestSeqNr) =>
-          val maxSeqNr = highSeqNrs.lastOption.fold(highestSeqNr)(_._2)
-          if (_cmd.fromSequenceNr > highestSeqNr) {
-            replayedInOrder.iterator.flatten.foreach(_cmd.callback)
-            actor.succeed(promise, maxSeqNr)
+          if (leg.journalId == layout.writeJournalId && highestSeqNr > layout.highestSeqNr) {
+            actor.log.error(
+              "Detected competing write for [{}], stopping per-pid actor (expected={}, actual={})",
+              actor.pid,
+              layout.highestSeqNr,
+              highestSeqNr)
+            actor.failAndDrain(promise, PerPidActorStopping)
+          } else if (legs.size == 1 || left <= 0) {
+            actor.succeed(promise, layout.highestSeqNr)
             actor.transitionTo(None)
           } else {
-            reversedMessages.headOption match {
-              case None =>
-                if (_cmd.toSequenceNr >= highestSeqNr) {
-                  replayedInOrder.iterator.flatten.foreach(_cmd.callback)
-                  actor.succeed(promise, maxSeqNr)
-                  if (!foundMetadata) {
-                    actor.metadata = Some(
-                      MultiJournalMetadata(
-                        highSeqNrs.removed(actor.hotJournalId).updated(currentJournal, highestSeqNr)))
-                  }
-                  actor.transitionTo(None)
-                } else if (isColdestJournal) {
-                  replayedInOrder.iterator.flatten.foreach(_cmd.callback)
-                  actor.succeed(promise, maxSeqNr)
-
-                  if (!foundMetadata) probeMetaOrTransitionToNone(highestSeqNr)
-                  else actor.transitionTo(None)
-                } else {
-                  // probe meta then transition to next coolest
-                  probeMetaAndThen(highestSeqNr, transitionToCooler(actor, Nil, highestSeqNr))
-                }
-
-              case Some(lastRepr) =>
-                val inOrderFromThisJournal = reversedMessages.reverse
-                if (isColdestJournal || inOrderFromThisJournal.head.sequenceNr == _cmd.fromSequenceNr) {
-                  (inOrderFromThisJournal.iterator ++ replayedInOrder.iterator.flatten)
-                    .take(_cmd.max.min(Int.MaxValue).toInt)
-                    .foreach(_cmd.callback)
-                  actor.succeed(promise, maxSeqNr)
-
-                  if (!foundMetadata) {
-                    if (lastRepr.sequenceNr == highestSeqNr) {
-                      actor.metadata =
-                        admissibleLatestMetadata.orElse(SomeEmptyMetadata).map(_.updated(currentJournal, highestSeqNr))
-                      actor.transitionTo(None)
-                    } else probeMetaOrTransitionToNone(highestSeqNr)
-                  } else actor.transitionTo(None)
-                } else {
-                  val transition = transitionToCooler(actor, inOrderFromThisJournal, highestSeqNr)
-                  if (!foundMetadata) {
-                    if (lastRepr.sequenceNr == highestSeqNr) {
-                      actor.metadata = admissibleLatestMetadata.map(_.updated(currentJournal, highestSeqNr))
-                      actor.transitionTo(transition())
-                    } else {
-                      probeMetaAndThen(highestSeqNr, transition)
-                    }
-                  } else {
-                    actor.transitionTo(transition())
-                  }
-                }
-            }
-          }
-
-        case JournalProtocol.ReplayedMessage(repr) =>
-          // when probing, only the probed event matters
-          if (probing.forall(_._1 == repr.sequenceNr)) {
-            val (stripped, meta) = stripMultiJournalMetadata(repr)
-            if (meta.isEmpty && !isColdestJournal) {
-              log.error(
-                "Detected persisted event missing metadata in warm journal for [{}], at seqNr [{}].  Stopping per-pid actor",
-                pid,
-                repr.sequenceNr)
-              actor.failAndDrain(promise, MissingExpectedMetadata)
-            } else {
-              latestMetadata = meta
-              if (probing.isEmpty) reversedMessages = stripped :: reversedMessages
-            }
+            actor.transitionTo(Some(ReplayingLegs.start(actor, cmd, layout, legs.tail, left)))
           }
       }
     }
 
-    def transitionToCooler(actor: PerPidActor, inOrder: Seq[PersistentRepr], foundHighSeqNr: Long) = {
-      assume(directedReplay.fold(journals.size > 1)(_.size > 1))
-
-      () => {
-        val foundMetadata = actor.metadata.exists(!_.isEmpty)
-        val journalRange = journals.dropRight(1)
-        val highSeqs = if (foundHighSeqNr > 0) highSeqNrs.updated(currentJournal, foundHighSeqNr) else highSeqNrs
-        val nextReplayedInOrder = {
-          val foundByJournal = inOrder.size.toLong +: (replayedInOrder.map(_.size.toLong))
-          if (foundByJournal.sum > _cmd.max) {
-            // assumes that we have fewer than Int.MaxValue events in memory, which seems like a safe assumption
-            Vector(Seq.from((inOrder.iterator ++ replayedInOrder.iterator.flatten).take(_cmd.max.toInt)))
-          } else inOrder +: replayedInOrder
-        }
-
-        directedReplay match {
-          case Some(legs) if legs.size == 1 =>
-            nextReplayedInOrder.iterator.flatten.foreach(_cmd.callback)
-            val highestSeqNr = highSeqs.lastOption.fold(0L)(_._2)
-            actor.succeed(promise, highestSeqNr)
-            None
-
-          case Some(legs) =>
-            val remainingLegs = legs.dropRight(1)
-            val leg = remainingLegs.last
-            actor.journals(leg.journalId) ! JournalProtocol.ReplayMessages(
-              leg.fromSequenceNr,
-              leg.toSequenceNr,
-              _cmd.max,
-              actor.pid,
-              actor.self)
-            Some(
-              new ReplayingFromCool(
-                _cmd,
-                journalRange,
-                Some(remainingLegs),
-                nextReplayedInOrder,
-                highSeqs,
-                foundMetadata))
-
-          case None =>
-            val journalCmd =
-              if (_cmd.isMaxSeqNrQuery || _cmd.isReplayOnlyLast) {
-                JournalProtocol.ReplayMessages(_cmd.fromSequenceNr, _cmd.toSequenceNr, _cmd.max, actor.pid, actor.self)
-              } else {
-                val effectiveTo = inOrder.headOption
-                  .orElse(replayedInOrder.dropWhile(_.isEmpty).headOption.flatMap(_.headOption))
-                  .fold(_cmd.toSequenceNr)(_.sequenceNr - 1)
-                JournalProtocol.ReplayMessages(_cmd.fromSequenceNr, effectiveTo, _cmd.max, actor.pid, actor.self)
-              }
-
-            actor.journals(journalRange.last) ! journalCmd
-            Some(new ReplayingFromCool(_cmd, journalRange, None, nextReplayedInOrder, highSeqs, foundMetadata))
-        }
-      }
-    }
-
-    // if true, not guaranteed that a replayed event will have MultiJournalMetadata
-    val currentJournal: Int = directedReplay.fold(journals.last)(_.last.journalId)
-
-    private def promise = _cmd.maxSeqNrPromise
+    private def promise = cmd.maxSeqNrPromise
   }
 
-  private final class RecoveringMetadataForWrite(_cmd: WriteOp, journals: Range) extends CurrentAction {
+  private object ReplayingLegs {
+    def start(
+        actor: PerPidActor,
+        cmd: ReplayMessages,
+        layout: EntityLayout,
+        legs: Vector[ReplayLeg],
+        remaining: Long): ReplayingLegs = {
+      val leg = legs.head
+      actor.journals(leg.journalId) ! JournalProtocol.ReplayMessages(
+        leg.fromSequenceNr,
+        leg.toSequenceNr,
+        remaining,
+        actor.pid,
+        actor.self)
+      new ReplayingLegs(cmd, layout, legs, remaining)
+    }
+  }
+
+  /** Replay-only-last below the highest sequence number: asks the journal holding toSequenceNr */
+  private final class ReplayingLast(cmd: ReplayMessages, highestSeqNr: Long) extends CurrentAction {
     def behavior(actor: PerPidActor): Actor.Receive = {
-      var remainingJournals = journals
-      var reversedMessages: List[PersistentRepr] = Nil
-      var latestMetadata: Option[MultiJournalMetadata] = None
-      var highSeqNrs = SortedMap.empty[Int, Long]
-
-      def currentJournal: Int = remainingJournals.last
-
-      def transitionToNextAction(actor: PerPidActor): Unit = {
-        val metadataFromEvent =
-          latestMetadata.fold(Map.empty[Int, Long])(actor.admissibleMetaMap(_, currentJournal))
-        actor.metadata = Some(MultiJournalMetadata(metadataFromEvent ++ highSeqNrs.removed(actor.hotJournalId)))
-        actor.transitionTo(actor.nextActionForWrite(_cmd))
-      }
-
-      def transitionToCoolerJournal(actor: PerPidActor): Unit = {
-        remainingJournals = remainingJournals.dropRight(1)
-        reversedMessages = Nil
-        latestMetadata = None
-        actor.journals(currentJournal) ! JournalProtocol.ReplayMessages(-1, Long.MaxValue, 1, actor.pid, actor.self)
-      }
+      var latest: Option[PersistentRepr] = None
 
       {
         case JournalProtocol.ReplayMessagesFailure(cause) =>
-          actor.failAndTransition(_cmd.promiseForFailure, cause)
+          actor.failAndTransition(cmd.maxSeqNrPromise, cause)
 
         case JournalProtocol.ReplayedMessage(repr) =>
-          reversedMessages = repr :: reversedMessages
-          stripMultiJournalMetadata(repr)._2.foreach { metadata =>
-            latestMetadata = Some(metadata)
+          if (latest.isEmpty && repr.sequenceNr <= cmd.toSequenceNr) latest = Some(repr)
+          else {
+            actor.log.error(
+              "JournalProtocol violation: Per-pid actor for [{}] received more messages from the journal than requested",
+              actor.pid)
+            actor.failAndTransition(cmd.maxSeqNrPromise, JournalProtocolViolation)
           }
 
-        case JournalProtocol.RecoverySuccess(0) if reversedMessages.nonEmpty =>
-          actor.failAndTransition(_cmd.promiseForFailure, JournalProtocolViolation)
-
-        case JournalProtocol.RecoverySuccess(_) if reversedMessages.drop(1).nonEmpty =>
-          actor.failAndTransition(_cmd.promiseForFailure, JournalProtocolViolation)
-
-        case JournalProtocol.RecoverySuccess(highestSeqNr) =>
-          if (highestSeqNr > 0) {
-            highSeqNrs = highSeqNrs.updated(currentJournal, highestSeqNr)
-          }
-
-          if (latestMetadata.nonEmpty || remainingJournals.size == 1) {
-            transitionToNextAction(actor)
-          } else {
-            transitionToCoolerJournal(actor)
-          }
+        case JournalProtocol.RecoverySuccess(_) =>
+          latest.foreach(repr => cmd.callback(stripMultiJournalMetadata(repr)._1))
+          actor.succeed(cmd.maxSeqNrPromise, highestSeqNr)
+          actor.transitionTo(None)
       }
     }
   }
 
-  private final class DeletingEvents(_cmd: DeleteMessagesTo, journals: Range) extends CurrentAction {
+  private final class DeletingEvents(_cmd: DeleteMessagesTo, journalIds: Seq[Int]) extends CurrentAction {
     def behavior(actor: PerPidActor): Actor.Receive = {
-      actor.journals(journals.head) ! JournalProtocol.DeleteMessagesTo(actor.pid, _cmd.toSequenceNr, actor.self)
+      actor.journals(journalIds.head) ! JournalProtocol.DeleteMessagesTo(actor.pid, _cmd.toSequenceNr, actor.self)
 
       {
         case DeleteMessagesFailure(cause, _) =>
@@ -962,17 +589,18 @@ private[multijournal] object MultiJournal {
           actor.transitionTo(None)
 
         case _: DeleteMessagesSuccess =>
-          if (journals.size == 1) {
+          if (journalIds.size == 1) {
             actor.succeed(_cmd.promise, ())
             actor.transitionTo(None)
-          } else actor.transitionTo(Some(new DeletingEvents(_cmd, journals.tail)))
+          } else actor.transitionTo(Some(new DeletingEvents(_cmd, journalIds.tail)))
       }
     }
   }
 
-  private final class WritingEvents(_cmd: WriteMessages) extends CurrentAction {
+  private final class WritingEvents(_cmd: WriteMessages, layout: EntityLayout) extends CurrentAction {
     def behavior(actor: PerPidActor): Actor.Receive = {
-      val messagesWithMeta = actor.metadata.fold(_cmd.messages) { metadata =>
+      val metadata = layout.metadata
+      val messagesWithMeta =
         _cmd.messages.map { write =>
           val payload = write.payload.map { repr =>
             repr.metadata match {
@@ -988,8 +616,8 @@ private[multijournal] object MultiJournal {
           }
           AtomicWrite(payload)
         }
-      }
-      actor.hotJournal ! JournalProtocol.WriteMessages(messagesWithMeta, actor.self, actor.instanceId)
+      actor
+        .journals(layout.writeJournalId) ! JournalProtocol.WriteMessages(messagesWithMeta, actor.self, actor.instanceId)
       var promiseResponse: List[Try[Unit]] = Nil
       val remaining = mutable.ListBuffer.from(messagesWithMeta.map(_.payload.size))
 
@@ -1000,7 +628,12 @@ private[multijournal] object MultiJournal {
           remaining.dropInPlace(1)
 
           if (remaining.isEmpty) {
-            actor.succeed(_cmd.promise, promiseResponse.reverse)
+            val results = promiseResponse.reverse
+            actor.layout = if (results.forall(_.isSuccess)) {
+              val highest = _cmd.messages.iterator.map(_.highestSequenceNr).max
+              Some(layout.copy(highestSeqNr = math.max(layout.highestSeqNr, highest)))
+            } else None // not worth working out which sequence numbers were written
+            actor.succeed(_cmd.promise, results)
             actor.transitionTo(None)
           }
         } else {
@@ -1012,7 +645,7 @@ private[multijournal] object MultiJournal {
 
         case JournalProtocol.WriteMessagesFailed(cause, _) =>
           actor.fail(_cmd.promise, cause)
-          actor.metadata = None
+          actor.layout = None
           actor.transitionTo(None)
 
         case JournalProtocol.WriteMessageSuccess(_, instanceId) if actor.instanceId == instanceId =>
@@ -1033,15 +666,13 @@ private[multijournal] object MultiJournal {
   private final case class PerPidActorRequestsStop(persistenceId: String, actor: ActorRef)
   private final case class DeferredByDrain(persistenceId: String, cmd: PerPidCommand)
 
-  private val SomeEmptyMetadata = Some(MultiJournalMetadata.Empty)
-  private val ThunkNone = () => None
   private val SuccessUnit = Success(())
   private val JournalProtocolViolation = new IllegalStateException("JournalProtocol violation detected")
     with NoStackTrace
   private val PerPidActorStopping = new RuntimeException("Per-pid actor is stopping") with NoStackTrace
   private val OperationSuperseded = new RuntimeException("Operation superseded") with NoStackTrace
-  private val MissingExpectedMetadata = new IllegalStateException(
-    "Detected events in current journal without proper metadata") with NoStackTrace
+  private val InconsistentJournals = new IllegalStateException(
+    "Sequence numbers in the journals are inconsistent for this persistence ID") with NoStackTrace
 }
 
 /** INTERNAL API */
@@ -1097,6 +728,22 @@ private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
   val journals =
     try { spawnJournals() }
     catch { case NonFatal(ex) => log.error(ex, "Startup failed"); throw ex }
+
+  // journals newer than this are the read-only tail: they only receive writes for persistence IDs which already have
+  // events in them
+  val defaultWriteJournalId: Int = {
+    val readOnlyTail = config.getInt("read-only-tail")
+    val (minJournalId, maxJournalId) = (journals.keys.min, journals.keys.max)
+    require(
+      readOnlyTail >= 0 && readOnlyTail <= maxJournalId - minJournalId,
+      s"read-only-tail must be between 0 and the number of journals minus 1, was [$readOnlyTail]")
+    if (readOnlyTail > 0)
+      log.info(
+        "Journals [{}] are read-only: new events go to journal [{}] unless a persistence ID already has events in a newer journal",
+        ((maxJournalId - readOnlyTail + 1) to maxJournalId).mkString(", "),
+        maxJournalId - readOnlyTail)
+    maxJournalId - readOnlyTail
+  }
 
   val coordinatedShutdown = CoordinatedShutdown(context.system)
 
@@ -1185,7 +832,9 @@ private[multijournal] final class MultiJournal(config: Config, cfgPath: String)
 
       case None =>
         val handle =
-          new PerPidHandle(context.actorOf(perPidHandle(persistenceId, perPidIdleTimeout, journals)), Instant.now())
+          new PerPidHandle(
+            context.actorOf(perPidHandle(persistenceId, perPidIdleTimeout, journals, defaultWriteJournalId)),
+            Instant.now())
         perPidActors.update(persistenceId, handle)
         context.watchWith(handle.ref, PerPidActorStopped(persistenceId, handle.ref))
         handle.ref
