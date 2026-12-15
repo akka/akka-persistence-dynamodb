@@ -662,6 +662,12 @@ private[multijournal] object MultiJournal {
 
   private final case class PerPidActorStopped(persistenceId: String, actor: ActorRef)
   private final case class JournalStopped(id: Int)
+
+  private final class UnderlyingJournalStopped(id: Int, path: String)
+      extends IllegalStateException(
+        s"Journal [$id] ($path) of the multi-journal has stopped, so the multi-journal fails every operation until the " +
+        "actor system is restarted")
+      with NoStackTrace
   private final case class PerPidActorRequestsStop(persistenceId: String, actor: ActorRef)
   private final case class DeferredByDrain(persistenceId: String, cmd: PerPidCommand)
 
@@ -790,9 +796,20 @@ private[multijournal] class MultiJournal(config: Config, cfgPath: String) extend
       }
 
     case JournalStopped(id) =>
-      if (coordinatedShutdown.shutdownReason().isEmpty) {
-        log.error("Watched journal (id {}) stopped, shutting down", id)
-        context.stop(self)
+      if (journalStopped.isEmpty) {
+        val path = config.getString(s"journals.$id")
+        val cause = new UnderlyingJournalStopped(id, path)
+        // Akka Persistence never recreates a stopped journal plugin, so fail every operation from now on rather than
+        // leaving them without a reply (writes would wait forever)
+        if (coordinatedShutdown.shutdownReason().isEmpty)
+          log.error(
+            "Journal [{}] ({}) stopped: the multi-journal will fail every operation until the actor system is restarted",
+            id,
+            path)
+        journalStopped = Some(cause)
+        // their pending operations fail as they stop
+        perPidActors.valuesIterator.foreach(handle => context.stop(handle.ref))
+        perPidActors.clear()
       }
   }
 
@@ -830,7 +847,12 @@ private[multijournal] class MultiJournal(config: Config, cfgPath: String) extend
     throw new IllegalStateException(
       "asyncReadHighestSequenceNr is not supposed to be called when implementing AsyncReplay.  This is a bug, please report")
 
-  private def commandToPid(persistenceId: String, cmd: PerPidCommand): Unit = {
+  private def commandToPid(persistenceId: String, cmd: PerPidCommand): Unit = journalStopped match {
+    case Some(cause) => cmd.promiseForFailure.tryFailure(cause)
+    case None        => toPerPidActor(persistenceId, cmd)
+  }
+
+  private def toPerPidActor(persistenceId: String, cmd: PerPidCommand): Unit = {
     val actor = perPidActors.get(persistenceId) match {
       case Some(handle) =>
         handle.lastAccess = Instant.now()
@@ -849,4 +871,7 @@ private[multijournal] class MultiJournal(config: Config, cfgPath: String) extend
   }
 
   private val perPidActors = mutable.Map.empty[String, PerPidHandle]
+
+  /** Set when an underlying journal has stopped: every operation then fails with it */
+  private var journalStopped: Option[Throwable] = None
 }
