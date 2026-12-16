@@ -256,6 +256,14 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
       }
     }
 
+    // EmptyTimestamp is from an item without a timestamp, see JournalDao.highestItemWithoutTimestamp
+    def checkHighestTimestamp(highest: (Long, Instant)): Future[(Long, Instant)] = {
+      val (seqNr, timestamp) = highest
+      if (seqNr > 0 && timestamp == InstantFactory.EmptyTimestamp)
+        Future.failed(JournalDao.highestItemWithoutTimestamp(persistenceId, seqNr))
+      else Future.successful(highest)
+    }
+
     val pendingWrite = Option(writesInProgress.get(persistenceId)) match {
       case Some(f) =>
         log.debug("Write in progress for [{}], deferring replayMessages until write completed", persistenceId)
@@ -281,7 +289,7 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
               perItem(item, context)
               item.seqNr -> item.writeTimestamp
             }
-            highestIfNotLatest.getOrElse(Future.successful(latestSeqNrAndTimestamp))
+            highestIfNotLatest.getOrElse(checkHighestTimestamp(latestSeqNrAndTimestamp))
           }
       } else if (fromSequenceNr >= 0 && toSequenceNr == Long.MaxValue && max == Long.MaxValue) {
         // this is the normal case, highest sequence number from last event
@@ -300,6 +308,7 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
             if (item.seqNr >= fromSequenceNr) { perItem(item, context) }
             (item.seqNr, item.writeTimestamp)
           })
+          .flatMap(checkHighestTimestamp)(ExecutionContext.parasitic)
 
         if (fromSequenceNr == 1) fromStream
         else

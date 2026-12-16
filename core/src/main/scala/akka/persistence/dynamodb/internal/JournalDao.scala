@@ -61,6 +61,16 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
   private final case class EventExpiry(seqNr: Long, expiry: Option[Long], expiryMarker: Option[Long])
 
   private final case class EventExpiryUpdate(seqNr: Long, marker: Boolean, expiry: Long)
+
+  // An item without a timestamp is not an event. Earlier versions of the cleanup tool could write such items, for
+  // example a tombstone above the highest event. Reads treat them as deleted. When one is the highest item above
+  // sequence number 0, the next sequence number is not known, and reads of the highest sequence number fail.
+  def highestItemWithoutTimestamp(persistenceId: String, seqNr: Long): IllegalStateException =
+    new IllegalStateException(
+      s"The highest journal item of persistenceId [$persistenceId], sequence number [$seqNr], has no timestamp. " +
+      "It is not an event, so the highest sequence number is not known. Delete the item to continue from the " +
+      s"highest event, or add the attribute [${JournalAttributes.Timestamp}] in epoch microseconds to keep the " +
+      "sequence number.")
 }
 
 /**
@@ -395,7 +405,12 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     val result =
       FirstUnexpiredItem(client, request, attributeValues, checkExpiry, now, settings.querySettings.bufferSize).map {
         _.fold((0L, Instant.EPOCH)) { item =>
-          (item.get(SeqNr).n().toLong, InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong))
+          val seqNr = item.get(SeqNr).n().toLong
+          Option(item.get(Timestamp)) match {
+            case Some(timestamp)    => (seqNr, InstantFactory.fromEpochMicros(timestamp.n().toLong))
+            case None if seqNr <= 0 => (0L, Instant.EPOCH)
+            case None               => throw highestItemWithoutTimestamp(persistenceId, seqNr)
+          }
         }
       }
 

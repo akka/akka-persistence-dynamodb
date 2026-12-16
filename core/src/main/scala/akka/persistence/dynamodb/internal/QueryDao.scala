@@ -116,10 +116,12 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
       Source
         .fromPublisher(publisher)
         .mapConcat { response =>
+          // an item without a timestamp is not an event, see JournalDao.highestItemWithoutTimestamp
           response
             .items()
             .iterator()
             .asScala
+            .filter(item => includeDeleted || item.containsKey(Timestamp))
             .map(item => itemFromJournal(persistenceId, item, includeDeleted, checkExpiry, now))
         }
         .mapAsync(settings.journalFallbackSettings.batchSize) {
@@ -177,13 +179,16 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
       now: Long): ItemInJournal = {
     import JournalAttributes._
 
-    if (includeDeleted && (item.containsKey(Deleted) ||
+    if (includeDeleted && (item.containsKey(Deleted) || !item.containsKey(Timestamp) ||
       (checkExpiry && item.containsKey(ExpiryMarker) && item.get(ExpiryMarker).n.toLong <= now))) {
-      // deleted or expired item
+      // deleted or expired item, or an item without a timestamp
       SerializedJournalItem(
         persistenceId = persistenceId,
         seqNr = item.get(SeqNr).n().toLong,
-        writeTimestamp = InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong),
+        // EmptyTimestamp marks an item without a timestamp, which DynamoDBJournal.replayMessages checks
+        writeTimestamp =
+          if (item.containsKey(Timestamp)) InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong)
+          else InstantFactory.EmptyTimestamp,
         readTimestamp = InstantFactory.EmptyTimestamp,
         payload = None,
         serId = 0,
@@ -443,7 +448,8 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
       .asScala
       .map { response =>
         val items = response.items()
-        if (items.isEmpty)
+        // an item without a timestamp is not an event
+        if (items.isEmpty || !items.get(0).containsKey(Timestamp))
           None
         else {
           val timestampMicros = items.get(0).get(Timestamp).n().toLong
@@ -511,7 +517,8 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
       .asScala
       .flatMap { response =>
         val items = response.items()
-        if (items.isEmpty)
+        // an item without a timestamp is not an event
+        if (items.isEmpty || !items.get(0).containsKey(Timestamp))
           Future.successful(None)
         else {
           Future.successful(Some(createItemFromJournal(items.get(0), includePayload)))
