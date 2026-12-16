@@ -560,12 +560,10 @@ class EventSourcedCleanupSpec
       eventItems.size shouldBe n
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < x) {
+        // no expiry marker at x, because later events keep track of the highest sequence number
+        if (seqNr <= x) {
           eventItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == x) { // expiry marker at x
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -608,12 +606,10 @@ class EventSourcedCleanupSpec
       eventItems.size shouldBe n
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < x) {
+        // no expiry marker at x, because later events keep track of the highest sequence number
+        if (seqNr <= x) {
           eventItem.get(Expiry).value.n.toLong should be >= beforeTimestamp.getEpochSecond
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == x) { // expiry marker at x
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong should be >= beforeTimestamp.getEpochSecond
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -674,12 +670,10 @@ class EventSourcedCleanupSpec
       eventItems.size shouldBe n
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < x) {
+        // no expiry marker at x, because later events keep track of the highest sequence number
+        if (seqNr <= x) {
           eventItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == x) { // expiry marker at x
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -1320,12 +1314,10 @@ class EventSourcedCleanupSpec
       eventItems.size shouldBe n
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < s) {
+        // no expiry marker at s, because later events keep track of the highest sequence number
+        if (seqNr <= s) {
           eventItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == s) { // expiry marker at snapshot
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -1377,12 +1369,10 @@ class EventSourcedCleanupSpec
       eventItems.size shouldBe n
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < s) {
+        // no expiry marker at s, because later events keep track of the highest sequence number
+        if (seqNr <= s) {
           eventItem.get(Expiry).value.n.toLong should be >= beforeTimestamp.getEpochSecond
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == s) { // expiry marker at snapshot
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong should be >= beforeTimestamp.getEpochSecond
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -1438,12 +1428,10 @@ class EventSourcedCleanupSpec
         eventItems.size shouldBe n
         forAll(eventItems) { eventItem =>
           val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-          if (seqNr < s) {
+          // no expiry marker at s, because later events keep track of the highest sequence number
+          if (seqNr <= s) {
             eventItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
             eventItem.get(ExpiryMarker) shouldBe None
-          } else if (seqNr == s) { // expiry marker at snapshot
-            eventItem.get(Expiry) shouldBe None
-            eventItem.get(ExpiryMarker).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
           } else {
             eventItem.get(Expiry) shouldBe None
             eventItem.get(ExpiryMarker) shouldBe None
@@ -1503,12 +1491,10 @@ class EventSourcedCleanupSpec
         eventItems.size shouldBe n
         forAll(eventItems) { eventItem =>
           val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-          if (seqNr < s) {
+          // no expiry marker at s, because later events keep track of the highest sequence number
+          if (seqNr <= s) {
             eventItem.get(Expiry).value.n.toLong should be >= beforeTimestamp.getEpochSecond
             eventItem.get(ExpiryMarker) shouldBe None
-          } else if (seqNr == s) { // expiry marker at snapshot
-            eventItem.get(Expiry) shouldBe None
-            eventItem.get(ExpiryMarker).value.n.toLong should be >= beforeTimestamp.getEpochSecond
           } else {
             eventItem.get(Expiry) shouldBe None
             eventItem.get(ExpiryMarker) shouldBe None

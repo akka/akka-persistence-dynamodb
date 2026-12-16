@@ -6,6 +6,9 @@ package akka.persistence.dynamodb.cleanup
 
 import java.time.Instant
 
+import scala.jdk.CollectionConverters._
+import scala.jdk.FutureConverters._
+
 import akka.Done
 import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.LoggingTestKit
@@ -17,6 +20,8 @@ import akka.persistence.dynamodb.TestData
 import akka.persistence.dynamodb.TestDbLifecycle
 import akka.persistence.dynamodb.cleanup.scaladsl.EventSourcedCleanup
 import org.scalatest.wordspec.AnyWordSpecLike
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 
 class EventSourcedCleanupRangeSpec
     extends ScalaTestWithActorTestKit(TestConfig.config)
@@ -225,8 +230,56 @@ class EventSourcedCleanupRangeSpec
         (1L, Some(f), None),
         (2L, Some(f), None),
         (3L, Some(l), None),
-        (4L, None, Some(l)),
+        (4L, Some(l), None),
         (5L, None, None))
+    }
+
+    "put the expiry marker only on the highest event" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 4)
+      val past = Instant.now().minusSeconds(1)
+      val p = past.getEpochSecond
+
+      cleanup.setExpiryForEvents(pid, 3, past).futureValue
+      // item 2 keeps its expiry, so that Time to Live removes it
+      cleanup.setExpiryForEvents(pid, 2, past).futureValue
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, Some(p), None), (4L, None, None))
+      expectRecovered(pid, "4", 4L)
+
+      cleanup.setExpiryForEvents(pid, 4, past).futureValue
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, Some(p), None), (4L, None, Some(p)))
+      expectRecovered(pid, "", 4L)
+    }
+
+    "put the expiry marker on the highest event that has not expired" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 5)
+
+      // event 5 has expired, but Time to Live has not removed it yet
+      val expired = Instant.now().minusSeconds(10).getEpochSecond
+      val request = UpdateItemRequest.builder
+        .tableName(settings.journalTable)
+        .key(Map(Pid -> AttributeValue.fromS(pid), SeqNr -> AttributeValue.fromN("5")).asJava)
+        .updateExpression(s"SET $Expiry = :expiry")
+        .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(expired.toString)).asJava)
+        .build()
+      client.updateItem(request).asScala.futureValue
+      expectRecovered(pid, "1|2|3|4", 4L)
+
+      val past = Instant.now().minusSeconds(1)
+      val p = past.getEpochSecond
+      cleanup.setExpiryForEvents(pid, 4, past).futureValue shouldBe Done
+      expiries(pid) shouldBe Seq(
+        (1L, Some(p), None),
+        (2L, Some(p), None),
+        (3L, Some(p), None),
+        (4L, None, Some(p)),
+        (5L, Some(expired), None))
+      expectRecovered(pid, "", 4L)
     }
 
     "write only the events whose expiry changes" in {
@@ -238,9 +291,9 @@ class EventSourcedCleanupRangeSpec
 
       cleanup.setExpiryForEvents(pid, 2, future).futureValue
 
-      // item 1 already has the earlier expiry
+      // items 1 and 2 already have the earlier expiry
       LoggingTestKit
-        .debug(s"Updated expiry of events for persistenceId [$pid], for sequence numbers [2] to [4],")
+        .debug(s"Updated expiry of events for persistenceId [$pid], for sequence numbers [3] to [4],")
         .expect {
           cleanup.setExpiryForEvents(pid, 4, later).futureValue
         }

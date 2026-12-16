@@ -601,9 +601,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     // An expiry is not moved to a later time. An event that counts as deleted because its expiry, or expiry marker,
     // has passed keeps that time, so that it is not visible again.
-    def expiryUpdate(item: EventExpiry, lastItem: Boolean): Option[EventExpiryUpdate] = {
-      // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
-      val marker = lastItem && !resetSequenceNumber
+    def expiryUpdate(item: EventExpiry, marker: Boolean): Option[EventExpiryUpdate] = {
       val newExpiry =
         (item.expiry ++ item.expiryMarker).foldLeft(expiryTimestamp.getEpochSecond)((a, b) => math.min(a, b))
       val alreadySet =
@@ -661,7 +659,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     // Returns the number of updated items. The items are streamed, so that one page of the query and one batch are
     // held in memory.
-    def updateInBatches(toSeqNr: Long): Future[Int] = {
+    def updateInBatches(toSeqNr: Long, markLastItem: Boolean): Future[Int] = {
       implicit val mat: ActorSystem[_] = system
 
       val request = QueryRequest.builder
@@ -687,7 +685,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         .concat(Source.single(None))
         // hold back one item, to know if it is the last item
         .statefulMap(() => Option.empty[EventExpiry])(
-          (previous, next) => (next, previous.flatMap(expiryUpdate(_, lastItem = next.isEmpty))),
+          (previous, next) => (next, previous.flatMap(expiryUpdate(_, marker = markLastItem && next.isEmpty))),
           _ => None)
         .collect { case Some(update) => update }
         .grouped(TransactionBatchSize)
@@ -695,13 +693,17 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         .runFold(0)(_ + _)
     }
 
-    val highestSeqNr =
-      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
-
     val result =
-      highestSeqNr.flatMap { toSeqNr =>
+      readHighestSequenceNr(persistenceId).flatMap { highestSeqNr =>
+        val toSeqNr = math.min(highestSeqNr, toSequenceNr)
+        // When not resetting the sequence number, the highest item gets an expiry marker instead of an expiry, which
+        // keeps track of the highest sequence number after the events have expired. Time to Live does not remove an
+        // item with a marker. Below the highest, the later events keep track of it.
+        val markLastItem = !resetSequenceNumber && toSeqNr == highestSeqNr
         // the highest is 0 when there are no events, or when all events have expired (check-expiry)
-        val updatedCount = if (toSeqNr <= 0) Future.successful(0) else updateInBatches(toSeqNr)
+        val updatedCount =
+          if (toSeqNr <= 0) Future.successful(0)
+          else updateInBatches(toSeqNr, markLastItem)
         updatedCount.map { count =>
           if (count == 0)
             log.debug(
