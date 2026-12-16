@@ -11,6 +11,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Failure
 import scala.util.Success
+import scala.util.control.NonFatal
 
 import akka.Done
 import akka.actor.ClassicActorSystemProvider
@@ -560,9 +561,15 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
 
     def loop(remaining: List[String], n: Int): Future[Done] = {
       remaining match {
-        case Nil => Future.successful(Done)
+        case Nil         => Future.successful(Done)
         case pid :: tail =>
-          pidOperation(pid).transformWith {
+          // a synchronous throw becomes a failed Future, so that it is logged with the persistence id
+          val pidResult =
+            try pidOperation(pid)
+            catch {
+              case NonFatal(e) => Future.failed(e)
+            }
+          pidResult.transformWith {
             case Success(_) =>
               if (n % settings.cleanupSettings.logProgressEvery == 0)
                 log.info("Cleanup {} [{}] of [{}].", operationName, n, size)
