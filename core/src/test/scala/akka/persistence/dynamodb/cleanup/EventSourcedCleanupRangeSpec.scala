@@ -83,5 +83,28 @@ class EventSourcedCleanupRangeSpec
       expectRecovered(pid2, "", 0L)
     }
 
+    "delete events to a sequence number above the highest" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+
+      cleanup.deleteEventsTo(pid, 5).futureValue shouldBe Done
+      val eventItems = getEventItemsFor(pid)
+      eventItems.map(_(SeqNr).n.toLong) shouldBe Seq(3L)
+      eventItems.head.get(Deleted).map(_.bool.booleanValue) shouldBe Some(true)
+      expectRecovered(pid, "", 3L)
+
+      cleanup.deleteAllEvents(pid, resetSequenceNumber = false).futureValue shouldBe Done
+    }
+
+    "do nothing in deleteEventsTo when there are no events" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      cleanup.deleteEventsTo(pid, 5).futureValue shouldBe Done
+      getEventItemsFor(pid) shouldBe empty
+    }
+
   }
 }

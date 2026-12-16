@@ -53,7 +53,8 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * @param persistenceId
    *   the persistence id to delete for
    * @param toSequenceNr
-   *   sequence nr (inclusive) to delete up to
+   *   sequence nr (inclusive) to delete up to. A value above the highest sequence number of the persistence id is
+   *   treated as the highest.
    */
   def deleteEventsTo(persistenceId: String, toSequenceNr: Long): CompletionStage[Done] =
     delegate.deleteEventsTo(persistenceId, toSequenceNr).asJava
@@ -193,7 +194,8 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * @param persistenceId
    *   the persistence id to set expiry for
    * @param toSequenceNr
-   *   sequence number (inclusive) to set expiry
+   *   sequence number (inclusive) to set expiry. A value above the highest sequence number of the persistence id is
+   *   treated as the highest.
    * @param expiryTimestamp
    *   expiration timestamp to set on selected events
    */
@@ -207,7 +209,8 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * @param persistenceId
    *   the persistence id to set expiry for
    * @param toSequenceNr
-   *   sequence number (inclusive) to set expiry
+   *   sequence number (inclusive) to set expiry. A value above the highest sequence number of the persistence id is
+   *   treated as the highest.
    * @param timeToLive
    *   time-to-live duration from now
    */
