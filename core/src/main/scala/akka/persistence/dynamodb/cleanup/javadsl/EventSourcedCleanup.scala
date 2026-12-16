@@ -30,6 +30,9 @@ import akka.persistence.dynamodb.cleanup.scaladsl
  * If `resetSequenceNumber` is `true` then an entity created with the same `persistenceId` will start from 0. Otherwise
  * it will continue from the latest highest used sequence number.
  *
+ * Setting an expiry on events does not move an existing expiry of an event to a later time. An event that already
+ * expires earlier keeps its expiry.
+ *
  * WARNING: reusing the same `persistenceId` after resetting the sequence number should be avoided, since it might be
  * confusing to reuse the same sequence number for new events.
  *

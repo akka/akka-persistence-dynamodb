@@ -52,6 +52,14 @@ class EventSourcedCleanupRangeSpec
     getEventItemsFor(pid).map(_(SeqNr).n.toLong)
   }
 
+  // sequence number, expiry and expiry marker of each item
+  private def expiries(pid: String): Seq[(Long, Option[Long], Option[Long])] = {
+    import akka.persistence.dynamodb.internal.JournalAttributes._
+    getEventItemsFor(pid).map { item =>
+      (item(SeqNr).n.toLong, item.get(Expiry).map(_.n.toLong), item.get(ExpiryMarker).map(_.n.toLong))
+    }
+  }
+
   "EventSourcedCleanup" must {
 
     "do nothing in deleteAllEvents when there are no events" in {
@@ -104,6 +112,118 @@ class EventSourcedCleanupRangeSpec
       val pid = nextPid()
       cleanup.deleteEventsTo(pid, 5).futureValue shouldBe Done
       getEventItemsFor(pid) shouldBe empty
+    }
+
+    "set expiry for all events again after the expiry time" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val past = Instant.now().minusSeconds(1)
+
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, past).futureValue shouldBe Done
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, past).futureValue shouldBe Done
+
+      val p = past.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, Some(p), None))
+      expectRecovered(pid, "", 0L)
+    }
+
+    "do nothing in setExpiryForAllEvents when there are no events" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val future = Instant.now().plusSeconds(3600)
+      Seq(false, true).foreach { reset =>
+        withClue(s"resetSequenceNumber = $reset: ") {
+          val pid = nextPid()
+          cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = reset, future).futureValue shouldBe Done
+          getEventItemsFor(pid) shouldBe empty
+        }
+      }
+    }
+
+    "do nothing in setExpiryForEvents when there are no events" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      cleanup.setExpiryForEvents(pid, 3, Instant.now().plusSeconds(3600)).futureValue shouldBe Done
+      getEventItemsFor(pid) shouldBe empty
+    }
+
+    "set expiry for events to a sequence number above the highest" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val past = Instant.now().minusSeconds(1)
+
+      cleanup.setExpiryForEvents(pid, 5, past).futureValue shouldBe Done
+
+      val p = past.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, None, Some(p)))
+      expectRecovered(pid, "", 3L)
+    }
+
+    "not make expired events visible again" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val past = Instant.now().minusSeconds(1)
+      val future = Instant.now().plusSeconds(3600)
+
+      cleanup.setExpiryForEvents(pid, 2, past).futureValue
+      expectRecovered(pid, "3", 3L)
+
+      cleanup.setExpiryForEvents(pid, 3, future).futureValue shouldBe Done
+
+      val p = past.getEpochSecond
+      val f = future.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, None, Some(f)))
+      expectRecovered(pid, "3", 3L)
+    }
+
+    "not move an expiry to a later time" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 5)
+      val future = Instant.now().plusSeconds(3600)
+      val later = Instant.now().plusSeconds(7200)
+
+      cleanup.setExpiryForEvents(pid, 2, future).futureValue
+      cleanup.setExpiryForEvents(pid, 4, later).futureValue shouldBe Done
+
+      val f = future.getEpochSecond
+      val l = later.getEpochSecond
+      expiries(pid) shouldBe Seq(
+        (1L, Some(f), None),
+        (2L, Some(f), None),
+        (3L, Some(l), None),
+        (4L, None, Some(l)),
+        (5L, None, None))
+    }
+
+    "move an expiry to an earlier time" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val future = Instant.now().plusSeconds(3600)
+      val later = Instant.now().plusSeconds(7200)
+
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, later).futureValue
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, future).futureValue shouldBe Done
+
+      val f = future.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(f), None), (2L, Some(f), None), (3L, Some(f), None))
+    }
+
+    "replace the expiry marker when the sequence number is reset" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val future = Instant.now().plusSeconds(3600)
+      val later = Instant.now().plusSeconds(7200)
+
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = false, future).futureValue
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, later).futureValue shouldBe Done
+
+      val f = future.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(f), None), (2L, Some(f), None), (3L, Some(f), None))
     }
 
   }

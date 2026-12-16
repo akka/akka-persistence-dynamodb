@@ -57,6 +57,10 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
   private val log: Logger = LoggerFactory.getLogger(classOf[JournalDao])
 
   private val base64Encoder = Base64.getEncoder
+
+  private final case class EventExpiry(seqNr: Long, expiry: Option[Long], expiryMarker: Option[Long])
+
+  private final case class EventExpiryUpdate(seqNr: Long, marker: Boolean, expiry: Long)
 }
 
 /**
@@ -555,23 +559,61 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       m
     }
 
-    def updateBatch(fromSeqNr: Long, toSeqNr: Long, lastBatch: Boolean): Future[Unit] = {
+    def readEventExpiries(toSeqNr: Long): Future[Seq[EventExpiry]] = {
+      implicit val mat: ActorSystem[_] = system
+
+      val request = QueryRequest.builder
+        .tableName(settings.journalTable)
+        .consistentRead(true)
+        .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
+        .expressionAttributeValues(
+          Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSeqNr.toString)).asJava)
+        .projectionExpression(s"$SeqNr, $Expiry, $ExpiryMarker")
+        .build()
+
+      Source
+        .fromPublisher(client.queryPaginator(request))
+        .mapConcat(_.items.iterator.asScala)
+        .map { item =>
+          EventExpiry(
+            seqNr = item.get(SeqNr).n().toLong,
+            expiry = Option(item.get(Expiry)).map(_.n().toLong),
+            expiryMarker = Option(item.get(ExpiryMarker)).map(_.n().toLong))
+        }
+        .runWith(Sink.seq)
+    }
+
+    // An expiry is not moved to a later time. An event that counts as deleted because its expiry, or expiry marker,
+    // has passed keeps that time, so that it is not visible again.
+    def expiryUpdates(items: Seq[EventExpiry]): Vector[EventExpiryUpdate] = {
+      val requestedExpiry = expiryTimestamp.getEpochSecond
+      val lastSeqNr = items.lastOption.fold(0L)(_.seqNr)
+      items.iterator.flatMap { item =>
+        // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
+        val marker = !resetSequenceNumber && item.seqNr == lastSeqNr
+        val newExpiry = (item.expiry ++ item.expiryMarker).foldLeft(requestedExpiry)((a, b) => math.min(a, b))
+        val alreadySet =
+          if (marker) item.expiryMarker.contains(newExpiry) && item.expiry.isEmpty
+          else item.expiry.contains(newExpiry) && item.expiryMarker.isEmpty
+        if (alreadySet) None else Some(EventExpiryUpdate(item.seqNr, marker, newExpiry))
+      }.toVector
+    }
+
+    def updateBatch(batch: Vector[EventExpiryUpdate]): Future[Unit] = {
       val result = {
         val expireItems =
-          (fromSeqNr to toSeqNr).map { seqNr =>
-            // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
+          batch.map { update =>
             val updateExpression =
-              if (lastBatch && !resetSequenceNumber && seqNr == toSeqNr) s"SET $ExpiryMarker = :expiry REMOVE $Expiry"
+              if (update.marker) s"SET $ExpiryMarker = :expiry REMOVE $Expiry"
               else s"SET $Expiry = :expiry REMOVE $ExpiryMarker"
 
             TransactWriteItem.builder
               .update(
                 Update.builder
                   .tableName(settings.journalTable)
-                  .key(pk(persistenceId, seqNr))
+                  .key(pk(persistenceId, update.seqNr))
                   .updateExpression(updateExpression)
-                  .expressionAttributeValues(
-                    Map(":expiry" -> AttributeValue.fromN(expiryTimestamp.getEpochSecond.toString)).asJava)
+                  .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(update.expiry.toString)).asJava)
                   .build())
               .build()
           }
@@ -591,8 +633,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
           log.debug(
             "Updated expiry of events for persistenceId [{}], for sequence numbers [{}] to [{}], expiring at [{}], consumed [{}] WCU",
             persistenceId,
-            fromSeqNr,
-            toSeqNr,
+            batch.head.seqNr,
+            batch.last.seqNr,
             expiryTimestamp,
             response.consumedCapacity.iterator.asScala.map(_.capacityUnits.doubleValue()).sum)
         }
@@ -604,27 +646,33 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         }(ExecutionContext.parasitic)
     }
 
-    def updateInBatches(from: Long, maxTo: Long): Future[Unit] = {
-      if (from + TransactionBatchSize > maxTo) {
-        updateBatch(from, maxTo, lastBatch = true)
-      } else {
-        val to = from + TransactionBatchSize - 1
-        updateBatch(from, to, lastBatch = false).flatMap(_ => updateInBatches(to + 1, maxTo))
+    def updateInBatches(batches: List[Vector[EventExpiryUpdate]]): Future[Unit] = {
+      batches match {
+        case Nil           => Future.unit
+        case batch :: tail => updateBatch(batch).flatMap(_ => updateInBatches(tail))
       }
     }
 
-    val lowestSequenceNr = readLowestSequenceNr(persistenceId)
+    def noUpdate(toSeqNr: Long): Future[Unit] = {
+      log.debug("No expiry of events to update for persistenceId [{}], to sequence nr [{}]", persistenceId, toSeqNr)
+      Future.unit
+    }
+
     val highestSeqNr =
       readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
 
     val result =
-      for {
-        fromSeqNr <- lowestSequenceNr
-        toSeqNr <- highestSeqNr
-        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
-        // toSequenceNr have already been deleted
-        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else updateInBatches(fromSeqNr, toSeqNr)
-      } yield ()
+      highestSeqNr.flatMap { toSeqNr =>
+        // the highest is 0 when there are no events, or when all events have expired (check-expiry)
+        if (toSeqNr <= 0)
+          noUpdate(toSeqNr)
+        else
+          readEventExpiries(toSeqNr).flatMap { items =>
+            val updates = expiryUpdates(items)
+            if (updates.isEmpty) noUpdate(toSeqNr)
+            else updateInBatches(updates.grouped(TransactionBatchSize).toList)
+          }
+      }
 
     result
       .recoverWith { case c: CompletionException =>
