@@ -187,5 +187,63 @@ class DeleteSpec
       secondProbe.expectMsg(DeleteMessagesSuccess(12))
       thirdProbe.expectMsg(DeleteMessagesSuccess(14))
     }
+
+    "run a replay after the writes queued before it" in new Setup(this) {
+      val restartedProbe = TestProbe()
+      deleteMessages(this, 8)
+      journal ! JournalProtocol.WriteMessages(Seq(AtomicWrite(event(16, Instant.now(), None))), actorProbe.ref, 1)
+      // the persistent actor restarts (recovering from a snapshot at 16) while its write is still queued
+      journal ! JournalProtocol.ReplayMessages(17, Long.MaxValue, Long.MaxValue, pid, restartedProbe.ref)
+      recoverMetadataFromHot(this)
+
+      coldJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      lukewarmJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      actorProbe.expectMsg(DeleteMessagesSuccess(8))
+
+      // the write runs before the replay, so the replay sees it
+      hotJournalProbe.asserting[TestProbeJournal.WriteMessages] { write =>
+        write.messages.flatMap(_.payload).map(_.sequenceNr) shouldBe Seq(16L)
+        write.promise.success(Nil)
+      }
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+      actorProbe.expectMsgType[JournalProtocol.WriteMessageSuccess].persistent.sequenceNr shouldBe 16
+
+      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(16)
+      hotJournalProbe.asserting[TestProbeJournal.ReplayMessages] { replay =>
+        replay.fromSequenceNr shouldBe -1
+        replay.promise.success(Seq(event(16, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5L, 1 -> 10L))))))
+      }
+      restartedProbe.expectMsg(JournalProtocol.RecoverySuccess(16))
+    }
+
+    "supersede a queued replay with a later one, which runs after the writes queued before it" in new Setup(this) {
+      val firstRestartProbe = TestProbe()
+      val secondRestartProbe = TestProbe()
+      deleteMessages(this, 8)
+      journal ! JournalProtocol.ReplayMessages(16, Long.MaxValue, Long.MaxValue, pid, firstRestartProbe.ref)
+      journal ! JournalProtocol.WriteMessages(Seq(AtomicWrite(event(16, Instant.now(), None))), actorProbe.ref, 1)
+      journal ! JournalProtocol.ReplayMessages(17, Long.MaxValue, Long.MaxValue, pid, secondRestartProbe.ref)
+      recoverMetadataFromHot(this)
+
+      firstRestartProbe
+        .expectMsgType[JournalProtocol.ReplayMessagesFailure]
+        .cause
+        .getMessage shouldBe "Operation superseded"
+
+      coldJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      lukewarmJournalProbe.expectMessageType[TestProbeJournal.DeleteMessages].promise.success(())
+      actorProbe.expectMsg(DeleteMessagesSuccess(8))
+
+      hotJournalProbe.expectMessageType[TestProbeJournal.WriteMessages].promise.success(Nil)
+      actorProbe.expectMsg(JournalProtocol.WriteMessagesSuccessful)
+      actorProbe.expectMsgType[JournalProtocol.WriteMessageSuccess]
+
+      hotJournalProbe.expectMessageType[TestProbeJournal.ReadHighestSeqNr].promise.success(16)
+      hotJournalProbe
+        .expectMessageType[TestProbeJournal.ReplayMessages]
+        .promise
+        .success(Seq(event(16, Instant.now(), Some(MultiJournalMetadata(Map(0 -> 5L, 1 -> 10L))))))
+      secondRestartProbe.expectMsg(JournalProtocol.RecoverySuccess(16))
+    }
   }
 }

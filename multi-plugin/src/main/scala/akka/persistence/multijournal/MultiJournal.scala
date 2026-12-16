@@ -158,12 +158,14 @@ private[multijournal] object MultiJournal {
           layout = None
           startLocating(r)
         } else {
-          pendingReplay.foreach { pending =>
-            // later replay supersedes current replay
-            fail(pending.maxSeqNrPromise, OperationSuperseded)
-          }
-
-          pendingReplay = Some(r)
+          // A later replay supersedes a queued one (its persistent actor has restarted again). The replay runs after
+          // the writes and deletes which arrived before it, or it could miss events which are about to be written.
+          pending = pending.filter {
+            case queued: ReplayMessages =>
+              fail(queued.maxSeqNrPromise, OperationSuperseded)
+              false
+            case _ => true
+          } :+ r
         }
 
       case d @ DeleteMessagesTo(toSequenceNr, donePromise) =>
@@ -173,25 +175,25 @@ private[multijournal] object MultiJournal {
         } else {
           // Merge only with a delete at the end of the queue: moving a delete ahead of a queued write could delete
           // less than requested, since the journals cap a delete at the highest sequence number written so far
-          pendingWrites.lastOption match {
+          pending.lastOption match {
             case Some(DeleteMessagesTo(target, otherDonePromise)) if target >= toSequenceNr =>
               donePromise.completeWith(otherDonePromise.future)
 
             case Some(DeleteMessagesTo(_, otherDonePromise)) =>
               otherDonePromise.completeWith(donePromise.future)
               pendingPromises = pendingPromises.excl(otherDonePromise).incl(donePromise)
-              pendingWrites = pendingWrites.init :+ d
+              pending = pending.init :+ d
 
             case _ =>
               pendingPromises = pendingPromises.incl(donePromise)
-              pendingWrites = pendingWrites :+ d
+              pending = pending :+ d
           }
         }
 
       case w @ WriteMessages(_, promise) =>
         pendingPromises = pendingPromises.incl(promise)
         if (currentAction.isEmpty) startWrite(w)
-        else pendingWrites = pendingWrites :+ w
+        else pending = pending :+ w
 
       case _: JournalProtocol.Response =>
       // late replies from a journal, e.g. the per-message failures after a WriteMessagesFailed
@@ -215,17 +217,13 @@ private[multijournal] object MultiJournal {
             waitingForMetadata = Set.empty
           }
 
-          if (pendingReplay.nonEmpty || pendingWrites.nonEmpty) {
+          if (pending.nonEmpty) {
             // the first of these becomes the current action and the rest are queued again, in the same order
             val stash = createStash()
-            stash.prepend(
-              (pendingReplay.iterator ++ pendingWrites.iterator)
-                .map(m => Envelope(m, ActorRef.noSender, context.system))
-                .toSeq)
+            stash.prepend(pending.map(m => Envelope(m, ActorRef.noSender, context.system)))
             stash.unstashAll()
           }
-          pendingReplay = None
-          pendingWrites = Vector.empty
+          pending = Vector.empty
           PartialFunction.empty
 
         case Some(action) =>
@@ -252,9 +250,8 @@ private[multijournal] object MultiJournal {
 
     private var currentAction: Option[CurrentAction] = None
     private val javaIdleTimeout = idleTimeout.toJava
-    private var pendingReplay: Option[ReplayMessages] = None
-    // writes and deletes, run in arrival order
-    private var pendingWrites: Vector[WriteOp] = Vector.empty
+    // replays, writes and deletes waiting for the current action, run in arrival order
+    private var pending: Vector[PerPidCommand] = Vector.empty
 
     def succeed[T](promise: Promise[T], value: T): Unit = {
       promise.trySuccess(value)
@@ -599,19 +596,24 @@ private[multijournal] object MultiJournal {
   private final class WritingEvents(_cmd: WriteMessages, layout: EntityLayout) extends CurrentAction {
     def behavior(actor: PerPidActor): Actor.Receive = {
       val metadata = layout.metadata
+      // The metadata describes the older journals, so the oldest journal gets none. Its events then stay readable
+      // without this plugin, e.g. by nodes which haven't been updated yet when adding the multi-journal.
+      val attachMetadata = layout.writeJournalId > actor.minJournalId
       val messagesWithMeta =
         _cmd.messages.map { write =>
           val payload = write.payload.map { repr =>
-            repr.metadata match {
-              case None | Some(_: MultiJournalMetadata) => repr.withMetadata(metadata)
-              case Some(CompositeMetadata(entries)) =>
-                CompositeMetadata
-                  .construct(metadata +: entries.filter(!_.isInstanceOf[MultiJournalMetadata]))
-                  .fold(repr)(repr.withMetadata)
+            if (!attachMetadata) stripMultiJournalMetadata(repr)._1
+            else
+              repr.metadata match {
+                case None | Some(_: MultiJournalMetadata) => repr.withMetadata(metadata)
+                case Some(CompositeMetadata(entries)) =>
+                  CompositeMetadata
+                    .construct(metadata +: entries.filter(!_.isInstanceOf[MultiJournalMetadata]))
+                    .fold(repr)(repr.withMetadata)
 
-              case Some(otherMeta) =>
-                repr.withMetadata(new CompositeMetadata(Seq(metadata, otherMeta)))
-            }
+                case Some(otherMeta) =>
+                  repr.withMetadata(new CompositeMetadata(Seq(metadata, otherMeta)))
+              }
           }
           AtomicWrite(payload)
         }

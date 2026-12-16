@@ -124,7 +124,10 @@ class RolloutSpec
       // including the node which wrote the first events (and so has the layout from then)
       run(pid, "rollout-step-1", Vector("e1", "e2", "e3", "e4", "e5"), "e6")
 
-      stored("rollout-old.journal", pid).map(_.sequenceNr) shouldBe Vector(1L, 2L)
+      val inOldJournal = stored("rollout-old.journal", pid)
+      inOldJournal.map(_.sequenceNr) shouldBe Vector(1L, 2L)
+      // no plugin metadata in the old journal, so nodes without the plugin can still read its events
+      inOldJournal.map(_.metadata).distinct shouldBe Vector(None)
       val inNewJournal = stored("rollout-new.journal", pid)
       inNewJournal.map(_.sequenceNr) shouldBe Vector(3L, 4L, 5L, 6L)
       inNewJournal.map(multiJournalMetadata).distinct shouldBe Vector(Some(Map(0 -> 2L)))
