@@ -163,8 +163,9 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * Delete everything related to one single `persistenceId`. All events and snapshots are deleted.
    *
    * The snapshot is deleted before the events. When the returned `CompletionStage` fails, events can remain in the
-   * journal. Calling this method again deletes what is left. Until then, an entity started with this persistence id can
-   * recover to the wrong state from the remaining events.
+   * journal. Calling this method again deletes what is left. Do not start an entity with this persistence id until a
+   * call of this method has succeeded. Until then, the remaining events can recover the entity to a state that is not
+   * valid, or make its event handler fail during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -385,9 +386,10 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
    *
    * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
-   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Until
-   * then, an entity started with this persistence id after the expiry time can recover to the wrong state from the
-   * events without expiry.
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not
+   * start an entity with this persistence id until a call of this method has succeeded. Until then, after the expiry
+   * time, the events without expiry can recover the entity to a state that is not valid, or make its event handler fail
+   * during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -408,9 +410,10 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
    *
    * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
-   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Until
-   * then, an entity started with this persistence id after the expiry time can recover to the wrong state from the
-   * events without expiry.
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not
+   * start an entity with this persistence id until a call of this method has succeeded. Until then, after the expiry
+   * time, the events without expiry can recover the entity to a state that is not valid, or make its event handler fail
+   * during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for
