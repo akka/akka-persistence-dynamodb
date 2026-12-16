@@ -490,6 +490,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
           if (lastBatch && keepTombstone) {
             // update last item instead of deleting, keeping it as a tombstone to keep track of latest seqNr even
             // though all events have been deleted
+            // the update creates the item when it is missing, for example removed by Time to Live, so set a
+            // timestamp, see highestItemWithoutTimestamp
+            val timestamp = AttributeValue.fromN(InstantFactory.toEpochMicros(InstantFactory.now()).toString)
             val deleteMarker =
               TransactWriteItem
                 .builder()
@@ -498,8 +501,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
                   .tableName(settings.journalTable)
                   .key(pk(persistenceId, to))
                   .updateExpression(
-                    s"SET $Deleted = :del REMOVE $EventPayload, $EventSerId, $EventSerManifest, $Writer, $MetaPayload, $MetaSerId, $MetaSerManifest")
-                  .expressionAttributeValues(Map(":del" -> AttributeValue.fromBool(true)).asJava)
+                    s"SET $Deleted = :del, $Timestamp = if_not_exists($Timestamp, :ts) REMOVE $EventPayload, $EventSerId, $EventSerManifest, $Writer, $MetaPayload, $MetaSerId, $MetaSerManifest")
+                  .expressionAttributeValues(Map(":del" -> AttributeValue.fromBool(true), ":ts" -> timestamp).asJava)
                   .build())
                 .build()
             deleteItems :+ deleteMarker

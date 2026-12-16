@@ -16,6 +16,8 @@ import akka.actor.testkit.typed.scaladsl.LogCapturing
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import akka.actor.typed.ActorSystem
 import akka.actor.typed.scaladsl.adapter._
+import akka.persistence.DeleteMessagesSuccess
+import akka.persistence.JournalProtocol.DeleteMessagesTo
 import akka.persistence.JournalProtocol.RecoverySuccess
 import akka.persistence.JournalProtocol.ReplayMessages
 import akka.persistence.JournalProtocol.ReplayMessagesFailure
@@ -192,6 +194,37 @@ class ItemWithoutTimestampSpec
             message)
         }
       }
+    }
+  }
+
+  "A tombstone where the event is missing" must {
+
+    "get a timestamp in deleteEventsTo" in {
+      val pid = nextPid()
+      persistEvents(pid, 5)
+      deleteItem(pid, 3) // as if removed by Time to Live
+
+      cleanup.deleteEventsTo(pid, 3).futureValue shouldBe Done
+      val items = getEventItemsFor(pid)
+      items.map(_(SeqNr).n.toLong) shouldBe Seq(3L, 4L, 5L)
+      items.head.get(Deleted).map(_.bool.booleanValue) shouldBe Some(true)
+      items.head.contains(Timestamp) shouldBe true
+      expectRecovered(pid, "4|5", 5L)
+    }
+
+    "get a timestamp in a journal delete" in {
+      val pid = nextPid()
+      persistEvents(pid, 5)
+      deleteItem(pid, 3) // as if removed by Time to Live
+
+      val probe = createTestProbe[Any]()
+      journal ! DeleteMessagesTo(pid, 3, probe.ref.toClassic)
+      probe.expectMessage(DeleteMessagesSuccess(3))
+      val items = getEventItemsFor(pid)
+      items.map(_(SeqNr).n.toLong) shouldBe Seq(3L, 4L, 5L)
+      items.head.get(Deleted).map(_.bool.booleanValue) shouldBe Some(true)
+      items.head.contains(Timestamp) shouldBe true
+      expectRecovered(pid, "4|5", 5L)
     }
   }
 }
