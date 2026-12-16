@@ -126,8 +126,9 @@ class EventSourcedCleanupSpec
           val from = (iteration * batchSize) + 1
           iteration = iteration + 1
           val to = Math.min(maxSeqNumber, from + batchSize - 1)
-          val expectedMsg = s"Deleted events from [$from] to [$to] for persistenceId [$pid], consumed [4.0] WCU"
-          event.message == expectedMsg
+          // the consumed capacity depends on the DynamoDB version, so the figure is not compared
+          val expectedMsg = s"Deleted events from [$from] to [$to] for persistenceId [$pid], consumed ["
+          event.message.startsWith(expectedMsg) && event.message.endsWith("] WCU")
         }
         .expect {
           cleanup.deleteAllEvents(pid, resetSequenceNumber = true).futureValue
@@ -192,8 +193,9 @@ class EventSourcedCleanupSpec
           val from = (iteration * batchSize) + 1
           iteration = iteration + 1
           val to = Math.min(maxSeqNumber, from + batchSize - 1)
-          val expectedMsg = s"Deleted events from [$from] to [$to] for persistenceId [$pid], consumed [4.0] WCU"
-          event.message == expectedMsg
+          // the consumed capacity depends on the DynamoDB version, so the figure is not compared
+          val expectedMsg = s"Deleted events from [$from] to [$to] for persistenceId [$pid], consumed ["
+          event.message.startsWith(expectedMsg) && event.message.endsWith("] WCU")
         }
         .expect {
           cleanup.deleteAllEvents(pid, resetSequenceNumber = false).futureValue
@@ -658,10 +660,11 @@ class EventSourcedCleanupSpec
           val from = (iteration * batchSize) + 1
           iteration = iteration + 1
           val to = Math.min(x, from + batchSize - 1)
+          // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed [4.0] WCU"
-          event.message == expectedMessage
+            s" expiring at [$expiryTimestamp], consumed ["
+          event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {
           cleanup.setExpiryForEvents(pid, toSequenceNr = x, expiryTimestamp).futureValue
@@ -811,10 +814,11 @@ class EventSourcedCleanupSpec
           val from = (iteration * batchSize) + 1
           iteration = iteration + 1
           val to = Math.min(n, from + batchSize - 1)
+          // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed [4.0] WCU"
-          event.message == expectedMessage
+            s" expiring at [$expiryTimestamp], consumed ["
+          event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {
           cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, expiryTimestamp).futureValue
@@ -953,10 +957,11 @@ class EventSourcedCleanupSpec
           val from = (iteration * batchSize) + 1
           iteration = iteration + 1
           val to = Math.min(n, from + batchSize - 1)
+          // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed [4.0] WCU"
-          event.message == expectedMessage
+            s" expiring at [$expiryTimestamp], consumed ["
+          event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {
           cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = false, expiryTimestamp).futureValue
