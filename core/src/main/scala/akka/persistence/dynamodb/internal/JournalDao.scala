@@ -559,47 +559,20 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       m
     }
 
-    def readEventExpiries(toSeqNr: Long): Future[Seq[EventExpiry]] = {
-      implicit val mat: ActorSystem[_] = system
-
-      val request = QueryRequest.builder
-        .tableName(settings.journalTable)
-        .consistentRead(true)
-        .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
-        .expressionAttributeValues(
-          Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSeqNr.toString)).asJava)
-        .projectionExpression(s"$SeqNr, $Expiry, $ExpiryMarker")
-        .build()
-
-      Source
-        .fromPublisher(client.queryPaginator(request))
-        .mapConcat(_.items.iterator.asScala)
-        .map { item =>
-          EventExpiry(
-            seqNr = item.get(SeqNr).n().toLong,
-            expiry = Option(item.get(Expiry)).map(_.n().toLong),
-            expiryMarker = Option(item.get(ExpiryMarker)).map(_.n().toLong))
-        }
-        .runWith(Sink.seq)
-    }
-
     // An expiry is not moved to a later time. An event that counts as deleted because its expiry, or expiry marker,
     // has passed keeps that time, so that it is not visible again.
-    def expiryUpdates(items: Seq[EventExpiry]): Vector[EventExpiryUpdate] = {
-      val requestedExpiry = expiryTimestamp.getEpochSecond
-      val lastSeqNr = items.lastOption.fold(0L)(_.seqNr)
-      items.iterator.flatMap { item =>
-        // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
-        val marker = !resetSequenceNumber && item.seqNr == lastSeqNr
-        val newExpiry = (item.expiry ++ item.expiryMarker).foldLeft(requestedExpiry)((a, b) => math.min(a, b))
-        val alreadySet =
-          if (marker) item.expiryMarker.contains(newExpiry) && item.expiry.isEmpty
-          else item.expiry.contains(newExpiry) && item.expiryMarker.isEmpty
-        if (alreadySet) None else Some(EventExpiryUpdate(item.seqNr, marker, newExpiry))
-      }.toVector
+    def expiryUpdate(item: EventExpiry, lastItem: Boolean): Option[EventExpiryUpdate] = {
+      // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
+      val marker = lastItem && !resetSequenceNumber
+      val newExpiry =
+        (item.expiry ++ item.expiryMarker).foldLeft(expiryTimestamp.getEpochSecond)((a, b) => math.min(a, b))
+      val alreadySet =
+        if (marker) item.expiryMarker.contains(newExpiry) && item.expiry.isEmpty
+        else item.expiry.contains(newExpiry) && item.expiryMarker.isEmpty
+      if (alreadySet) None else Some(EventExpiryUpdate(item.seqNr, marker, newExpiry))
     }
 
-    def updateBatch(batch: Vector[EventExpiryUpdate]): Future[Unit] = {
+    def updateBatch(batch: Seq[EventExpiryUpdate]): Future[Unit] = {
       val result = {
         val expireItems =
           batch.map { update =>
@@ -646,16 +619,40 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         }(ExecutionContext.parasitic)
     }
 
-    def updateInBatches(batches: List[Vector[EventExpiryUpdate]]): Future[Unit] = {
-      batches match {
-        case Nil           => Future.unit
-        case batch :: tail => updateBatch(batch).flatMap(_ => updateInBatches(tail))
-      }
-    }
+    // Returns the number of updated items. The items are streamed, so that one page of the query and one batch are
+    // held in memory.
+    def updateInBatches(toSeqNr: Long): Future[Int] = {
+      implicit val mat: ActorSystem[_] = system
 
-    def noUpdate(toSeqNr: Long): Future[Unit] = {
-      log.debug("No expiry of events to update for persistenceId [{}], to sequence nr [{}]", persistenceId, toSeqNr)
-      Future.unit
+      val request = QueryRequest.builder
+        .tableName(settings.journalTable)
+        .consistentRead(true)
+        .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
+        .expressionAttributeValues(
+          Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSeqNr.toString)).asJava)
+        .projectionExpression(s"$SeqNr, $Expiry, $ExpiryMarker")
+        .build()
+
+      Source
+        .fromPublisher(client.queryPaginator(request))
+        .mapConcat(_.items.iterator.asScala)
+        .map { item =>
+          Option(
+            EventExpiry(
+              seqNr = item.get(SeqNr).n().toLong,
+              expiry = Option(item.get(Expiry)).map(_.n().toLong),
+              expiryMarker = Option(item.get(ExpiryMarker)).map(_.n().toLong)))
+        }
+        // None marks the end, which concat only emits after the query has completed successfully
+        .concat(Source.single(None))
+        // hold back one item, to know if it is the last item
+        .statefulMap(() => Option.empty[EventExpiry])(
+          (previous, next) => (next, previous.flatMap(expiryUpdate(_, lastItem = next.isEmpty))),
+          _ => None)
+        .collect { case Some(update) => update }
+        .grouped(TransactionBatchSize)
+        .mapAsync(1)(batch => updateBatch(batch).map(_ => batch.size)(ExecutionContext.parasitic))
+        .runFold(0)(_ + _)
     }
 
     val highestSeqNr =
@@ -664,14 +661,14 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     val result =
       highestSeqNr.flatMap { toSeqNr =>
         // the highest is 0 when there are no events, or when all events have expired (check-expiry)
-        if (toSeqNr <= 0)
-          noUpdate(toSeqNr)
-        else
-          readEventExpiries(toSeqNr).flatMap { items =>
-            val updates = expiryUpdates(items)
-            if (updates.isEmpty) noUpdate(toSeqNr)
-            else updateInBatches(updates.grouped(TransactionBatchSize).toList)
-          }
+        val updatedCount = if (toSeqNr <= 0) Future.successful(0) else updateInBatches(toSeqNr)
+        updatedCount.map { count =>
+          if (count == 0)
+            log.debug(
+              "No expiry of events to update for persistenceId [{}], to sequence nr [{}]",
+              persistenceId,
+              toSeqNr)
+        }
       }
 
     result
