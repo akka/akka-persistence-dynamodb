@@ -8,6 +8,7 @@ import java.time.Instant
 import java.util.UUID
 
 import scala.concurrent.Await
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters.ListHasAsScala
 import scala.jdk.CollectionConverters.MapHasAsJava
@@ -63,6 +64,7 @@ import software.amazon.awssdk.core.SdkBytes
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue
 import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest
+import software.amazon.awssdk.services.dynamodb.model.PutItemResponse
 import software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException
 import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 import software.amazon.awssdk.services.dynamodb.model.IdempotentParameterMismatchException
@@ -953,26 +955,7 @@ class DynamoDBJournalWithFallbackSpec
             .flatMap { breadcrumb =>
               breadcrumb shouldBe "breadcrumb"
 
-              val ddbClient = ClientProvider(system).clientFor("akka.persistence.dynamodb.client")
-              val serialization = SerializationExtension(system)
-
-              val serializer = serialization.findSerializerFor(breadcrumb)
-              val bytes = serializer.toBinary(breadcrumb)
-              val manifest = Serializers.manifestFor(serializer, breadcrumb)
-
-              val attributes = new java.util.HashMap[String, AttributeValue]
-              attributes.put(Pid, AttributeValue.fromS(persistenceId.id))
-              attributes.put(SeqNr, AttributeValue.fromN("1"))
-              attributes.put(EntityTypeSlice, AttributeValue.fromS(s"$entityType-$slice"))
-              attributes.put(Timestamp, AttributeValue.fromN(InstantFactory.toEpochMicros(Instant.now()).toString))
-              attributes.put(Writer, AttributeValue.fromS(writerUuid.toString))
-              attributes.put(BreadcrumbSerId, AttributeValue.fromN(serializer.identifier.toString))
-              attributes.put(BreadcrumbSerManifest, AttributeValue.fromS(manifest))
-              attributes.put(BreadcrumbPayload, AttributeValue.fromB(SdkBytes.fromByteArray(bytes)))
-
-              ddbClient
-                .putItem(PutItemRequest.builder.tableName(settings.journalTable).item(attributes).build)
-                .asScala
+              putBreadcrumbItem(persistenceId.id, entityType, slice, writerUuid, seqNr = 1)
                 .map { _ =>
                   invocations.expectNext(10.millis)
                 }(system.executionContext)
@@ -994,6 +977,52 @@ class DynamoDBJournalWithFallbackSpec
         result.persistent.sequenceNr shouldBe 1
       }
     }
+
+    "not read the fallback store for the event before a replay from a snapshot" in withFallbackStoreProbe {
+      (_, invocations) =>
+        new Setup {
+          val probe = TypedTestProbe[Any]()
+          val classicProbeRef = probe.ref.toClassic
+
+          // a breadcrumb whose event is missing from the fallback store: reading it would fail the recovery
+          Await.result(putBreadcrumbItem(persistenceId.id, entityType, slice, writerUuid, seqNr = 1), 3.seconds)
+
+          // recovery from a snapshot at seqNr 1
+          journal.tell(
+            ReplayMessages(2, Long.MaxValue, Long.MaxValue, persistenceId.id, classicProbeRef),
+            classicProbeRef)
+
+          probe.expectMessage(RecoverySuccess(1))
+          invocations.expectNoMessage(100.millis)
+        }
+    }
+  }
+
+  private def putBreadcrumbItem(
+      persistenceId: String,
+      entityType: String,
+      slice: Int,
+      writerUuid: UUID,
+      seqNr: Long): Future[PutItemResponse] = {
+    val ddbClient = ClientProvider(system).clientFor("akka.persistence.dynamodb.client")
+    val serialization = SerializationExtension(system)
+
+    val breadcrumb = "breadcrumb"
+    val serializer = serialization.findSerializerFor(breadcrumb)
+    val bytes = serializer.toBinary(breadcrumb)
+    val manifest = Serializers.manifestFor(serializer, breadcrumb)
+
+    val attributes = new java.util.HashMap[String, AttributeValue]
+    attributes.put(Pid, AttributeValue.fromS(persistenceId))
+    attributes.put(SeqNr, AttributeValue.fromN(seqNr.toString))
+    attributes.put(EntityTypeSlice, AttributeValue.fromS(s"$entityType-$slice"))
+    attributes.put(Timestamp, AttributeValue.fromN(InstantFactory.toEpochMicros(Instant.now()).toString))
+    attributes.put(Writer, AttributeValue.fromS(writerUuid.toString))
+    attributes.put(BreadcrumbSerId, AttributeValue.fromN(serializer.identifier.toString))
+    attributes.put(BreadcrumbSerManifest, AttributeValue.fromS(manifest))
+    attributes.put(BreadcrumbPayload, AttributeValue.fromB(SdkBytes.fromByteArray(bytes)))
+
+    ddbClient.putItem(PutItemRequest.builder.tableName(settings.journalTable).item(attributes).build).asScala
   }
 
   private def withFallbackStoreProbe(

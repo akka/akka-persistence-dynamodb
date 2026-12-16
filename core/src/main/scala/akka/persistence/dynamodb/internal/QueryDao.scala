@@ -59,11 +59,17 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
 
   private val logging = Logging(system.classicSystem, this.getClass.getName)
 
+  /**
+   * Events from `fromSequenceNr` to `toSequenceNr`. An event below `payloadFromSeqNr` that was offloaded to the
+   * fallback store is returned without its payload and without reading the fallback store: the journal reads one event
+   * before a replay to learn the highest sequence number, and doesn't need that event's payload.
+   */
   def eventsByPersistenceId(
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
-      includeDeleted: Boolean): Source[SerializedJournalItem, NotUsed] = {
+      includeDeleted: Boolean,
+      payloadFromSeqNr: Long): Source[SerializedJournalItem, NotUsed] = {
     import JournalAttributes._
 
     if (toSequenceNr < fromSequenceNr) { // when max of 0
@@ -116,7 +122,11 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
             .asScala
             .map(item => itemFromJournal(persistenceId, item, includeDeleted, checkExpiry, now))
         }
-        .mapAsync(settings.journalFallbackSettings.batchSize)(followBreadcrumb)
+        .mapAsync(settings.journalFallbackSettings.batchSize) {
+          case jiwb: JournalItemWithBreadcrumb if jiwb.seqNr < payloadFromSeqNr =>
+            Future.successful(withoutPayload(jiwb))
+          case item => followBreadcrumb(item)
+        }
         .mapError { case c: CompletionException =>
           c.getCause
         }
@@ -511,6 +521,19 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
         Future.failed(c.getCause)
       }(ExecutionContext.parasitic)
   }
+
+  private def withoutPayload(item: JournalItemWithBreadcrumb): SerializedJournalItem =
+    SerializedJournalItem(
+      persistenceId = item.persistenceId,
+      seqNr = item.seqNr,
+      writeTimestamp = item.writeTimestamp,
+      readTimestamp = item.readTimestamp,
+      payload = None,
+      serId = 0,
+      serManifest = "",
+      writerUuid = item.writerUuid,
+      tags = item.tags,
+      metadata = item.metadata)
 
   private def followBreadcrumb(item: ItemInJournal): Future[SerializedJournalItem] =
     item match {

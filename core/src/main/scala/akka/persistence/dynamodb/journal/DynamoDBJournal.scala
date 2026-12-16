@@ -291,7 +291,12 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
         // event 0 does not normally ever get persisted, so we treat fromSequenceNr = 0 as if it were 1.
         val effectiveFrom = (fromSequenceNr - 1).max(1)
         val fromStream = query
-          .internalCurrentEventsByPersistenceId(persistenceId, effectiveFrom, toSequenceNr, includeDeleted = true)
+          .internalCurrentEventsByPersistenceId(
+            persistenceId,
+            effectiveFrom,
+            toSequenceNr,
+            includeDeleted = true,
+            payloadFromSeqNr = fromSequenceNr)
           .runWith(Sink.fold((0L, Instant.EPOCH)) { case (_, (item, context)) =>
             if (item.seqNr >= fromSequenceNr) { perItem(item, context) }
             (item.seqNr, item.writeTimestamp)
@@ -319,7 +324,8 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
             persistenceId,
             fromSequenceNr,
             effectiveToSequenceNr,
-            includeDeleted = false)
+            includeDeleted = false,
+            payloadFromSeqNr = fromSequenceNr)
           .runWith(Sink
             .foreach { case (item, context) => perItem(item, context) })
           .flatMap(_ => highestSeqNrAndTimestamp)
