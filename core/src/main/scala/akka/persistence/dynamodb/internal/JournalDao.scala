@@ -376,30 +376,24 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     val entityType = PersistenceId.extractEntityType(persistenceId)
     val timeToLiveSettings = settings.timeToLiveSettings.eventSourcedEntities.get(entityType)
 
-    val (filterExpression, filterAttributeValues) =
-      if (timeToLiveSettings.checkExpiry) {
-        val now = System.currentTimeMillis / 1000
-        val expression = s"attribute_not_exists($Expiry) OR $Expiry > :now"
-        val attributes = Map(":now" -> AttributeValue.fromN(now.toString))
-        (Some(expression), attributes)
-      } else (None, Map.empty[String, AttributeValue])
+    val checkExpiry = timeToLiveSettings.checkExpiry
+    val now = if (checkExpiry) System.currentTimeMillis / 1000 else 0
 
-    val requestBuilder = QueryRequest.builder
+    val request = QueryRequest.builder
       .tableName(settings.journalTable)
       .consistentRead(true)
       .keyConditionExpression(s"$Pid = :pid")
-      .expressionAttributeValues((attributeValues ++ filterAttributeValues).asJava)
-      .projectionExpression(s"$SeqNr, $Timestamp")
+      .expressionAttributeValues(attributeValues.asJava)
+      .projectionExpression(s"$SeqNr, $Timestamp, $Expiry")
       .scanIndexForward(false) // get last item (highest sequence nr)
-      .limit(1)
+      .build()
 
-    filterExpression.foreach(requestBuilder.filterExpression)
-
-    val result = client.query(requestBuilder.build()).asScala.map { response =>
-      response.items().asScala.headOption.fold((0L, Instant.EPOCH)) { item =>
-        (item.get(SeqNr).n().toLong, InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong))
+    val result =
+      FirstUnexpiredItem(client, request, attributeValues, checkExpiry, now, settings.querySettings.bufferSize).map {
+        _.fold((0L, Instant.EPOCH)) { item =>
+          (item.get(SeqNr).n().toLong, InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong))
+        }
       }
-    }
 
     if (log.isDebugEnabled)
       result.foreach { case (seqNr, timestamp) =>
@@ -521,14 +515,15 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     val lowestSequenceNrForDelete = readLowestSequenceNr(persistenceId)
     val highestSeqNrForDelete =
-      if (toSequenceNr == Long.MaxValue) readHighestSequenceNr(persistenceId)
-      else Future.successful(toSequenceNr)
+      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
 
     val result =
       for {
         fromSeqNr <- lowestSequenceNrForDelete
         toSeqNr <- highestSeqNrForDelete
-        _ <- deleteInBatches(fromSeqNr, toSeqNr)
+        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
+        // toSequenceNr have already been deleted
+        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else deleteInBatches(fromSeqNr, toSeqNr)
       } yield ()
 
     result
@@ -611,14 +606,15 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     val lowestSequenceNr = readLowestSequenceNr(persistenceId)
     val highestSeqNr =
-      if (toSequenceNr == Long.MaxValue) readHighestSequenceNr(persistenceId)
-      else Future.successful(toSequenceNr)
+      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
 
     val result =
       for {
         fromSeqNr <- lowestSequenceNr
         toSeqNr <- highestSeqNr
-        _ <- updateInBatches(fromSeqNr, toSeqNr)
+        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
+        // toSequenceNr have already been deleted
+        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else updateInBatches(fromSeqNr, toSeqNr)
       } yield ()
 
     result

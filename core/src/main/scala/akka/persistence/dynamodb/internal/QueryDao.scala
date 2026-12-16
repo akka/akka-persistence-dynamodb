@@ -59,11 +59,17 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
 
   private val logging = Logging(system.classicSystem, this.getClass.getName)
 
+  /**
+   * Events from `fromSequenceNr` to `toSequenceNr`. An event below `payloadFromSeqNr` that was offloaded to the
+   * fallback store is returned without its payload and without reading the fallback store: the journal reads one event
+   * before a replay to learn the highest sequence number, and doesn't need that event's payload.
+   */
   def eventsByPersistenceId(
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
-      includeDeleted: Boolean): Source[SerializedJournalItem, NotUsed] = {
+      includeDeleted: Boolean,
+      payloadFromSeqNr: Long): Source[SerializedJournalItem, NotUsed] = {
     import JournalAttributes._
 
     if (toSequenceNr < fromSequenceNr) { // when max of 0
@@ -110,74 +116,127 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
       Source
         .fromPublisher(publisher)
         .mapConcat { response =>
-          response.items().iterator().asScala.map { item =>
-            if (includeDeleted && (item.containsKey(Deleted) ||
-              (checkExpiry && item.containsKey(ExpiryMarker) && item.get(ExpiryMarker).n.toLong <= now))) {
-              // deleted or expired item
-              SerializedJournalItem(
-                persistenceId = persistenceId,
-                seqNr = item.get(SeqNr).n().toLong,
-                writeTimestamp = InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong),
-                readTimestamp = InstantFactory.EmptyTimestamp,
-                payload = None,
-                serId = 0,
-                serManifest = "",
-                writerUuid = "",
-                tags = Set.empty,
-                metadata = None)
-
-            } else {
-              val metadata = Option(item.get(MetaPayload)).map { metaPayload =>
-                SerializedEventMetadata(
-                  serId = item.get(MetaSerId).n().toInt,
-                  serManifest = item.get(MetaSerManifest).s(),
-                  payload = metaPayload.b().asByteArray())
-              }
-
-              val seqNr = item.get(SeqNr).n().toLong
-              val writeTimestamp = InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong)
-              val writerUuid = item.get(Writer).s()
-              val tags: Set[String] = if (item.containsKey(Tags)) item.get(Tags).ss().asScala.toSet else Set.empty
-
-              // events are saved with regular payload or a breadcrumb, but not both
-              if (item.containsKey(EventPayload)) {
-                SerializedJournalItem(
-                  persistenceId = persistenceId,
-                  seqNr = seqNr,
-                  writeTimestamp = writeTimestamp,
-                  readTimestamp = InstantFactory.EmptyTimestamp,
-                  payload = Some(item.get(EventPayload).b().asByteArray()),
-                  serId = item.get(EventSerId).n().toInt,
-                  serManifest = item.get(EventSerManifest).s(),
-                  writerUuid = item.get(Writer).s(),
-                  tags = tags,
-                  metadata = metadata)
-              } else if (item.containsKey(BreadcrumbPayload)) {
-                JournalItemWithBreadcrumb(
-                  persistenceId = persistenceId,
-                  seqNr = seqNr,
-                  writeTimestamp = writeTimestamp,
-                  readTimestamp = InstantFactory.EmptyTimestamp,
-                  writerUuid = writerUuid,
-                  tags = tags,
-                  metadata = metadata,
-                  breadcrumbSerId = item.get(BreadcrumbSerId).n().toInt,
-                  breadcrumbSerManifest = item.get(BreadcrumbSerManifest).s(),
-                  breadcrumbPayload = Some(item.get(BreadcrumbPayload).b().asByteArray()))
-              } else {
-                // neither?
-                val msg =
-                  s"Event in journal for persistenceId [$persistenceId] seqNr [$seqNr] is missing both event payload and breadcrumb"
-                logging.error(msg)
-                throw new IllegalStateException(msg)
-              }
-            }
-          }
+          response
+            .items()
+            .iterator()
+            .asScala
+            .map(item => itemFromJournal(persistenceId, item, includeDeleted, checkExpiry, now))
         }
-        .mapAsync(settings.journalFallbackSettings.batchSize)(followBreadcrumb)
+        .mapAsync(settings.journalFallbackSettings.batchSize) {
+          case jiwb: JournalItemWithBreadcrumb if jiwb.seqNr < payloadFromSeqNr =>
+            Future.successful(withoutPayload(jiwb))
+          case item => followBreadcrumb(item)
+        }
         .mapError { case c: CompletionException =>
           c.getCause
         }
+    }
+  }
+
+  /**
+   * The latest event for the persistence ID at or below `toSequenceNr`. A deleted event is returned without a payload
+   * (so that its sequence number is still known), but expired events are skipped, as for `eventsByPersistenceId(...,
+   * includeDeleted = true)`.
+   */
+  def latestEventByPersistenceId(persistenceId: String, toSequenceNr: Long): Future[Option[SerializedJournalItem]] = {
+    import JournalAttributes._
+
+    val entityType = PersistenceId.extractEntityType(persistenceId)
+    val checkExpiry = settings.timeToLiveSettings.eventSourcedEntities.get(entityType).checkExpiry
+    val now = if (checkExpiry) System.currentTimeMillis / 1000 else 0
+
+    val attributeValues =
+      Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSequenceNr.toString))
+
+    val request = QueryRequest.builder
+      .tableName(settings.journalTable)
+      .consistentRead(true)
+      .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
+      .expressionAttributeValues(attributeValues.asJava)
+      .scanIndexForward(false) // get last item
+      .build()
+
+    FirstUnexpiredItem(client, request, attributeValues, checkExpiry, now, settings.querySettings.bufferSize)
+      .flatMap {
+        case Some(item) =>
+          followBreadcrumb(itemFromJournal(persistenceId, item, includeDeleted = true, checkExpiry, now))
+            .map(Some(_))(ExecutionContext.parasitic)
+
+        case None => Future.successful(None)
+      }
+      .recoverWith { case c: CompletionException =>
+        Future.failed(c.getCause)
+      }(ExecutionContext.parasitic)
+  }
+
+  private def itemFromJournal(
+      persistenceId: String,
+      item: JMap[String, AttributeValue],
+      includeDeleted: Boolean,
+      checkExpiry: Boolean,
+      now: Long): ItemInJournal = {
+    import JournalAttributes._
+
+    if (includeDeleted && (item.containsKey(Deleted) ||
+      (checkExpiry && item.containsKey(ExpiryMarker) && item.get(ExpiryMarker).n.toLong <= now))) {
+      // deleted or expired item
+      SerializedJournalItem(
+        persistenceId = persistenceId,
+        seqNr = item.get(SeqNr).n().toLong,
+        writeTimestamp = InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong),
+        readTimestamp = InstantFactory.EmptyTimestamp,
+        payload = None,
+        serId = 0,
+        serManifest = "",
+        writerUuid = "",
+        tags = Set.empty,
+        metadata = None)
+
+    } else {
+      val metadata = Option(item.get(MetaPayload)).map { metaPayload =>
+        SerializedEventMetadata(
+          serId = item.get(MetaSerId).n().toInt,
+          serManifest = item.get(MetaSerManifest).s(),
+          payload = metaPayload.b().asByteArray())
+      }
+
+      val seqNr = item.get(SeqNr).n().toLong
+      val writeTimestamp = InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong)
+      val writerUuid = item.get(Writer).s()
+      val tags: Set[String] = if (item.containsKey(Tags)) item.get(Tags).ss().asScala.toSet else Set.empty
+
+      // events are saved with regular payload or a breadcrumb, but not both
+      if (item.containsKey(EventPayload)) {
+        SerializedJournalItem(
+          persistenceId = persistenceId,
+          seqNr = seqNr,
+          writeTimestamp = writeTimestamp,
+          readTimestamp = InstantFactory.EmptyTimestamp,
+          payload = Some(item.get(EventPayload).b().asByteArray()),
+          serId = item.get(EventSerId).n().toInt,
+          serManifest = item.get(EventSerManifest).s(),
+          writerUuid = writerUuid,
+          tags = tags,
+          metadata = metadata)
+      } else if (item.containsKey(BreadcrumbPayload)) {
+        JournalItemWithBreadcrumb(
+          persistenceId = persistenceId,
+          seqNr = seqNr,
+          writeTimestamp = writeTimestamp,
+          readTimestamp = InstantFactory.EmptyTimestamp,
+          writerUuid = writerUuid,
+          tags = tags,
+          metadata = metadata,
+          breadcrumbSerId = item.get(BreadcrumbSerId).n().toInt,
+          breadcrumbSerManifest = item.get(BreadcrumbSerManifest).s(),
+          breadcrumbPayload = Some(item.get(BreadcrumbPayload).b().asByteArray()))
+      } else {
+        // neither?
+        val msg =
+          s"Event in journal for persistenceId [$persistenceId] seqNr [$seqNr] is missing both event payload and breadcrumb"
+        logging.error(msg)
+        throw new IllegalStateException(msg)
+      }
     }
   }
 
@@ -462,6 +521,19 @@ import software.amazon.awssdk.services.dynamodb.model.QueryResponse
         Future.failed(c.getCause)
       }(ExecutionContext.parasitic)
   }
+
+  private def withoutPayload(item: JournalItemWithBreadcrumb): SerializedJournalItem =
+    SerializedJournalItem(
+      persistenceId = item.persistenceId,
+      seqNr = item.seqNr,
+      writeTimestamp = item.writeTimestamp,
+      readTimestamp = item.readTimestamp,
+      payload = None,
+      serId = 0,
+      serManifest = "",
+      writerUuid = item.writerUuid,
+      tags = item.tags,
+      metadata = item.metadata)
 
   private def followBreadcrumb(item: ItemInJournal): Future[SerializedJournalItem] =
     item match {

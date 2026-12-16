@@ -9,6 +9,7 @@ import java.time.Instant
 import java.time.{ Duration => JDuration }
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable
+import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import akka.NotUsed
 import akka.actor.ExtendedActorSystem
@@ -332,13 +333,15 @@ final class DynamoDBReadJournal(system: ExtendedActorSystem, config: Config, cfg
       Set.empty)
 
   /**
-   * INTERNAL API: Used by both journal replay and currentEventsByPersistenceId
+   * INTERNAL API: Used by both journal replay and currentEventsByPersistenceId. Events below `payloadFromSeqNr` that
+   * were offloaded to the fallback store come without their payload.
    */
   @InternalApi private[dynamodb] def internalCurrentEventsByPersistenceId(
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long,
-      includeDeleted: Boolean): Source[(SerializedJournalItem, AnyRef), NotUsed] = {
+      includeDeleted: Boolean,
+      payloadFromSeqNr: Long): Source[(SerializedJournalItem, AnyRef), NotUsed] = {
     val correlationId = QueryCorrelationId.get()
     val correlationIdText = CorrelationId.toLogText(correlationId)
     log.debug(
@@ -355,17 +358,42 @@ final class DynamoDBReadJournal(system: ExtendedActorSystem, config: Config, cfg
       correlationId.getOrElse(""))
 
     queryDao
-      .eventsByPersistenceId(persistenceId, fromSequenceNr, toSequenceNr, includeDeleted)
+      .eventsByPersistenceId(persistenceId, fromSequenceNr, toSequenceNr, includeDeleted, payloadFromSeqNr)
       .map { item =>
         item -> instrumentation.queryReceivedEvent(item.persistenceId, item.seqNr, context)
       }
+  }
+
+  /**
+   * INTERNAL API: Used by journal replay of only the latest event (fromSequenceNr = -1)
+   */
+  @InternalApi private[dynamodb] def internalLatestEventByPersistenceId(
+      persistenceId: String,
+      toSequenceNr: Long): Future[Option[(SerializedJournalItem, AnyRef)]] = {
+    val correlationId = QueryCorrelationId.get()
+    val correlationIdText = CorrelationId.toLogText(correlationId)
+    log.debug("[{}] latest event by persistenceId to seqNr [{}]{}", persistenceId, toSequenceNr, correlationIdText)
+
+    val context =
+      instrumentation.eventsByPersistenceIdCalled(persistenceId, -1, toSequenceNr, correlationId.getOrElse(""))
+
+    queryDao
+      .latestEventByPersistenceId(persistenceId, toSequenceNr)
+      .map(_.map { item =>
+        item -> instrumentation.queryReceivedEvent(item.persistenceId, item.seqNr, context)
+      })(ExecutionContext.parasitic)
   }
 
   override def currentEventsByPersistenceIdTyped[Event](
       persistenceId: String,
       fromSequenceNr: Long,
       toSequenceNr: Long): Source[EventEnvelope[Event], NotUsed] = {
-    internalCurrentEventsByPersistenceId(persistenceId, fromSequenceNr, toSequenceNr, includeDeleted = false)
+    internalCurrentEventsByPersistenceId(
+      persistenceId,
+      fromSequenceNr,
+      toSequenceNr,
+      includeDeleted = false,
+      payloadFromSeqNr = fromSequenceNr)
       .map { case (item, context) =>
         deserializeBySliceItem[Event](item, context)
       }

@@ -243,7 +243,19 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
 
   override def replayMessages(persistenceId: String, fromSequenceNr: Long, toSequenceNr: Long, max: Long)(
       recoveryCallback: PersistentRepr => Unit): Future[Long] = {
-    log.debug("replayMessages [{}] [{}]", persistenceId, fromSequenceNr)
+    if (log.isDebugEnabled) {
+      log.debug(s"replayMessages [$persistenceId] [${if (fromSequenceNr == -1) "last" else fromSequenceNr}]")
+    }
+
+    val perItem = { (item: SerializedJournalItem, context: AnyRef) =>
+      if (item.payload.isDefined) {
+        instrumentation.beforeDeserializeEvent(context)
+        val repr = deserializeItem(serialization, item)
+        instrumentation.afterDeserializeEvent(context)
+        recoveryCallback(repr)
+      }
+    }
+
     val pendingWrite = Option(writesInProgress.get(persistenceId)) match {
       case Some(f) =>
         log.debug("Write in progress for [{}], deferring replayMessages until write completed", persistenceId)
@@ -251,27 +263,55 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
         f.recover { case _ => Done }(ExecutionContext.parasitic)
       case None => FutureDone
     }
+
     pendingWrite.flatMap { _ =>
-      val highestSeqNrAndTimestamp = if (toSequenceNr == Long.MaxValue && max == Long.MaxValue) {
-        // this is the normal case, highest sequence number from last event
-        query
-          .internalCurrentEventsByPersistenceId(persistenceId, fromSequenceNr, toSequenceNr, includeDeleted = true)
-          .runWith(Sink.fold((0L, Instant.EPOCH)) { case (_, (item, context)) =>
-            // payload is empty for deleted item
-            if (item.payload.isDefined) {
-              instrumentation.beforeDeserializeEvent(context)
-              val repr = deserializeItem(serialization, item)
-              instrumentation.afterDeserializeEvent(context)
-              recoveryCallback(repr)
-            }
-            (item.seqNr, item.writeTimestamp)
-          })
-      } else if (toSequenceNr <= 0) {
+      val highestSeqNrAndTimestamp = if (toSequenceNr <= 0 || max == 0) {
         // no replay
         journalDao.readHighestSequenceNrAndTimestamp(persistenceId)
+      } else if (fromSequenceNr == -1) {
+        // replay only the latest event (at or below toSequenceNr), but still report the highest sequence number
+        val highestIfNotLatest =
+          if (toSequenceNr == Long.MaxValue) None
+          else Some(journalDao.readHighestSequenceNrAndTimestamp(persistenceId))
+
+        query
+          .internalLatestEventByPersistenceId(persistenceId, toSequenceNr)
+          .flatMap { latest =>
+            val latestSeqNrAndTimestamp = latest.fold(0L -> Instant.EPOCH) { case (item, context) =>
+              perItem(item, context)
+              item.seqNr -> item.writeTimestamp
+            }
+            highestIfNotLatest.getOrElse(Future.successful(latestSeqNrAndTimestamp))
+          }
+      } else if (fromSequenceNr >= 0 && toSequenceNr == Long.MaxValue && max == Long.MaxValue) {
+        // this is the normal case, highest sequence number from last event
+        // note that in the case where the last event persisted saved a snapshot (thus recovery will be from 1 + that event's
+        // sequenceNr), we actually do need to read from that event but not send it, otherwise we would report a highSeqNr of 0
+        // event 0 does not normally ever get persisted, so we treat fromSequenceNr = 0 as if it were 1.
+        val effectiveFrom = (fromSequenceNr - 1).max(1)
+        val fromStream = query
+          .internalCurrentEventsByPersistenceId(
+            persistenceId,
+            effectiveFrom,
+            toSequenceNr,
+            includeDeleted = true,
+            payloadFromSeqNr = fromSequenceNr)
+          .runWith(Sink.fold((0L, Instant.EPOCH)) { case (_, (item, context)) =>
+            if (item.seqNr >= fromSequenceNr) { perItem(item, context) }
+            (item.seqNr, item.writeTimestamp)
+          })
+
+        if (fromSequenceNr == 1) fromStream
+        else
+          fromStream.flatMap {
+            case (0L, _) =>
+              // nothing replayed, but we could be starting from ahead of what we deleted to
+              journalDao.readHighestSequenceNrAndTimestamp(persistenceId)
+
+            case _ => fromStream
+          }(ExecutionContext.parasitic)
       } else {
         // replay to custom sequence number
-
         val highestSeqNrAndTimestamp = journalDao.readHighestSequenceNrAndTimestamp(persistenceId)
 
         val effectiveToSequenceNr =
@@ -283,16 +323,13 @@ private[dynamodb] final class DynamoDBJournal(config: Config, cfgPath: String)
             persistenceId,
             fromSequenceNr,
             effectiveToSequenceNr,
-            includeDeleted = false)
+            includeDeleted = false,
+            payloadFromSeqNr = fromSequenceNr)
           .runWith(Sink
-            .foreach { case (item, instrumentationContext) =>
-              instrumentation.beforeDeserializeEvent(instrumentationContext)
-              val repr = deserializeItem(serialization, item)
-              instrumentation.afterDeserializeEvent(instrumentationContext)
-              recoveryCallback(repr)
-            })
+            .foreach { case (item, context) => perItem(item, context) })
           .flatMap(_ => highestSeqNrAndTimestamp)
       }
+
       highestSeqNrAndTimestamp.map { case (highestSeqNr, timestamp) =>
         val now = Instant.now()
         if (now.isBefore(timestamp)) {
