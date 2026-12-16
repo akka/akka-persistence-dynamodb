@@ -8,6 +8,7 @@ import java.time.Instant
 
 import akka.Done
 import akka.actor.testkit.typed.scaladsl.LogCapturing
+import akka.actor.testkit.typed.scaladsl.LoggingTestKit
 import akka.actor.testkit.typed.scaladsl.ScalaTestWithActorTestKit
 import akka.actor.typed.ActorSystem
 import akka.persistence.dynamodb.TestActors.Persister
@@ -114,6 +115,18 @@ class EventSourcedCleanupRangeSpec
       getEventItemsFor(pid) shouldBe empty
     }
 
+    "do nothing in deleteEventsTo below the lowest sequence number" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 5)
+
+      cleanup.deleteEventsTo(pid, 3).futureValue
+      cleanup.deleteEventsTo(pid, 2).futureValue shouldBe Done
+
+      seqNrs(pid) shouldBe Seq(3L, 4L, 5L)
+      expectRecovered(pid, "4|5", 5L)
+    }
+
     "set expiry for all events again after the expiry time" in {
       val cleanup = new EventSourcedCleanup(system)
       val pid = nextPid()
@@ -145,6 +158,20 @@ class EventSourcedCleanupRangeSpec
       val pid = nextPid()
       cleanup.setExpiryForEvents(pid, 3, Instant.now().plusSeconds(3600)).futureValue shouldBe Done
       getEventItemsFor(pid) shouldBe empty
+    }
+
+    "do nothing in setExpiryForEvents after all events have expired with reset" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      val past = Instant.now().minusSeconds(1)
+
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, past).futureValue
+      cleanup.setExpiryForEvents(pid, 3, Instant.now().plusSeconds(3600)).futureValue shouldBe Done
+
+      val p = past.getEpochSecond
+      expiries(pid) shouldBe Seq((1L, Some(p), None), (2L, Some(p), None), (3L, Some(p), None))
+      expectRecovered(pid, "", 0L)
     }
 
     "set expiry for events to a sequence number above the highest" in {
@@ -196,6 +223,31 @@ class EventSourcedCleanupRangeSpec
         (3L, Some(l), None),
         (4L, None, Some(l)),
         (5L, None, None))
+    }
+
+    "write only the events whose expiry changes" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val pid = nextPid()
+      persistEvents(pid, 5)
+      val future = Instant.now().plusSeconds(3600)
+      val later = Instant.now().plusSeconds(7200)
+
+      cleanup.setExpiryForEvents(pid, 2, future).futureValue
+
+      // item 1 already has the earlier expiry
+      LoggingTestKit
+        .debug(s"Updated expiry of events for persistenceId [$pid], for sequence numbers [2] to [4],")
+        .expect {
+          cleanup.setExpiryForEvents(pid, 4, later).futureValue
+        }
+
+      // all items already have their expiry
+      LoggingTestKit
+        .debug(s"Updated expiry of events for persistenceId [$pid]")
+        .withOccurrences(0)
+        .expect {
+          cleanup.setExpiryForEvents(pid, 4, later).futureValue
+        }
     }
 
     "move an expiry to an earlier time" in {
