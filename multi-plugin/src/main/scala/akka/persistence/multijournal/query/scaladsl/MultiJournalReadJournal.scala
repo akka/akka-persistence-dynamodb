@@ -375,33 +375,22 @@ final class MultiJournalReadJournal(system: ExtendedActorSystem, config: Config,
   override def timestampOf(persistenceId: String, sequenceNr: Long): Future[Option[Instant]] =
     EventTimestampQueries match {
       case Right(queries) =>
-        journalRange.foldLeft(Future.successful(Option.empty[Instant])) { (acc, journalId) =>
-          val query = queries(journalId).timestampOf(persistenceId, sequenceNr)
-          val flatMapped = acc.flatMap { prevResult =>
-            query.map { newResult =>
-              prevResult match {
-                case None => newResult
-                case Some(pr) =>
-                  if (newResult.exists(_ != pr)) {
-                    // it's potentially OK if an event was manually copied over from one journal to another
-                    log.warn(
-                      "Event for persistenceId [{}], seqNr [{}] was in multiple journals with different timestamps",
-                      persistenceId,
-                      sequenceNr)
-                  }
-                  prevResult
-              }
-            }(system.dispatcher)
-          }(ExecutionContext.parasitic)
-
-          flatMapped.recoverWith { case ex =>
-            query
-              .filter(_.isDefined)(ExecutionContext.parasitic)
-              .recoverWith { case _: NoSuchElementException =>
-                flatMapped // prefer the original exception
-              }(ExecutionContext.parasitic)
-          }(ExecutionContext.parasitic)
-        }
+        // Ask every journal, and fail if any of them fails: ignoring a failed journal could answer None, or a hotter
+        // copy's timestamp, as if it were the real answer
+        implicit val ec: ExecutionContext = ExecutionContext.parasitic
+        Future
+          .traverse(journalRange.toList)(journalId => queries(journalId).timestampOf(persistenceId, sequenceNr))
+          .map { results =>
+            val found = results.flatten
+            if (found.distinct.size > 1) {
+              // it's potentially OK if an event was manually copied over from one journal to another
+              log.warn(
+                "Event for persistenceId [{}], seqNr [{}] was in multiple journals with different timestamps",
+                persistenceId,
+                sequenceNr)
+            }
+            found.headOption // the coldest copy
+          }
 
       case Left(ex) => Future.failed(ex)
     }
