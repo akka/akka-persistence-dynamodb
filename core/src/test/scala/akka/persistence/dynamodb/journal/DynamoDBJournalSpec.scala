@@ -190,11 +190,7 @@ abstract class DynamoDBJournalBaseSpec(config: Config)
             persistent.writerUuid shouldBe writerUuid
 
           case ReplayMessagesFailure(cause) =>
-            val unwrappedCause = cause match {
-              case ee: java.util.concurrent.ExecutionException => ee.getCause
-              case _                                           => cause
-            }
-            fail(s"replay failed: ${cause.getMessage}", unwrappedCause)
+            fail(s"replay failed: ${cause.getMessage}", cause)
 
         } catch {
           case ex: Throwable if ex.isInstanceOf[Exception] || ex.isInstanceOf[AssertionError] =>

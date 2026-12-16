@@ -70,7 +70,6 @@ private[dynamodb] object DynamoDBJournal {
       case Some(meta) =>
         repr.withMetadata(serialization.deserialize(meta.payload, meta.serId, meta.serManifest).get)
     }
-
     reprWithMeta
   }
 

@@ -515,8 +515,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     val lowestSequenceNrForDelete = readLowestSequenceNr(persistenceId)
     val highestSeqNrForDelete =
-      if (toSequenceNr == Long.MaxValue) readHighestSequenceNr(persistenceId)
-      else readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))
+      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
 
     val result =
       for {
@@ -607,8 +606,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
 
     val lowestSequenceNr = readLowestSequenceNr(persistenceId)
     val highestSeqNr =
-      if (toSequenceNr == Long.MaxValue) readHighestSequenceNr(persistenceId)
-      else readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))
+      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
 
     val result =
       for {
