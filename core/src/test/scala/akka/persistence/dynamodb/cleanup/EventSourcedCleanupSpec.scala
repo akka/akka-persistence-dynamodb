@@ -659,7 +659,7 @@ class EventSourcedCleanupSpec
           // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed ["
+            s" expiring at [$expiryTimestamp] or earlier, consumed ["
           event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {
@@ -811,7 +811,7 @@ class EventSourcedCleanupSpec
           // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed ["
+            s" expiring at [$expiryTimestamp] or earlier, consumed ["
           event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {
@@ -954,7 +954,7 @@ class EventSourcedCleanupSpec
           // the consumed capacity depends on the DynamoDB version, so the figure is not compared
           val expectedMessage =
             s"Updated expiry of events for persistenceId [$pid], for sequence numbers [$from] to [$to]," +
-            s" expiring at [$expiryTimestamp], consumed ["
+            s" expiring at [$expiryTimestamp] or earlier, consumed ["
           event.message.startsWith(expectedMessage) && event.message.endsWith("] WCU")
         }
         .expect {

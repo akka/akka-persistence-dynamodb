@@ -642,7 +642,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       if (log.isDebugEnabled()) {
         result.foreach { response =>
           log.debug(
-            "Updated expiry of events for persistenceId [{}], for sequence numbers [{}] to [{}], expiring at [{}], consumed [{}] WCU",
+            "Updated expiry of events for persistenceId [{}], for sequence numbers [{}] to [{}], expiring at [{}] or earlier, consumed [{}] WCU",
             persistenceId,
             batch.head.seqNr,
             batch.last.seqNr,
