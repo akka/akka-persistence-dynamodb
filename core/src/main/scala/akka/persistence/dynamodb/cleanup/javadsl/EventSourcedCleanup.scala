@@ -65,6 +65,9 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
   /**
    * Delete all events related to one single `persistenceId`. Snapshots are not deleted.
    *
+   * With `check-expiry` enabled and the expiry of all events passed, the entity already starts from 0. The expired
+   * events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -75,6 +78,9 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
 
   /**
    * Delete all events related to the given list of `persistenceIds`. Snapshots are not deleted.
+   *
+   * With `check-expiry` enabled and the expiry of all events passed, the entity already starts from 0. The expired
+   * events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`.
    *
    * @param persistenceIds
    *   the persistence ids to delete for

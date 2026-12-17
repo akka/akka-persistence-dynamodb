@@ -158,6 +158,17 @@ class ItemWithoutTimestampSpec
       seqNrs(pid) shouldBe Seq(5L)
     }
 
+    "be deleted with deleteAllEvents when its expiry has passed" in {
+      val past = Instant.now().minusSeconds(1)
+      val pid = nextPid()
+      persistEvents(pid, 2)
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, past).futureValue
+      writeItemWithoutTimestamp(pid, 3, Expiry -> AttributeValue.fromN(past.getEpochSecond.toString))
+
+      cleanup.deleteAllEvents(pid, resetSequenceNumber = false).futureValue shouldBe Done
+      getEventItemsFor(pid) shouldBe empty
+    }
+
     "fail with a clear error when it is the highest item" in {
       // a tombstone above the highest event, and the events below it deleted
       val pid1 = nextPid()

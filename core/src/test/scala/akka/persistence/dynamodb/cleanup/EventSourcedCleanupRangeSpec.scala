@@ -82,14 +82,18 @@ class EventSourcedCleanupRangeSpec
       persistEvents(pid1, 3)
       cleanup.setExpiryForAllEvents(pid1, resetSequenceNumber = true, past).futureValue
       cleanup.deleteAllEvents(pid1, resetSequenceNumber = true).futureValue shouldBe Done
+      getEventItemsFor(pid1) shouldBe empty
       expectRecovered(pid1, "", 0L)
 
+      // the expiry with reset already gave up the sequence number, so no tombstone is kept
       val pid2 = nextPid()
       persistEvents(pid2, 3)
       cleanup.setExpiryForAllEvents(pid2, resetSequenceNumber = true, past).futureValue
       cleanup.deleteAllEvents(pid2, resetSequenceNumber = false).futureValue shouldBe Done
-      seqNrs(pid2) shouldBe Seq(1L, 2L, 3L)
+      getEventItemsFor(pid2) shouldBe empty
       expectRecovered(pid2, "", 0L)
+      persistEvents(pid2, 1)
+      expectRecovered(pid2, "1", 1L)
     }
 
     "delete events to a sequence number above the highest" in {
