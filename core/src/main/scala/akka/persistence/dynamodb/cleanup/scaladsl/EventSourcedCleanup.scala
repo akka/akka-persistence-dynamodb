@@ -80,7 +80,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    *   the persistence id to delete for
    * @param toSequenceNr
    *   sequence nr (inclusive) to delete up to. A value above the highest sequence number of the persistence id is
-   *   treated as the highest.
+   *   treated as the highest. `Long.MaxValue` gives the same result as `deleteAllEvents` with `resetSequenceNumber` set
+   *   to `false`, which also deletes the events when the expiry of all events has passed.
    */
   def deleteEventsTo(persistenceId: String, toSequenceNr: Long): Future[Done] = {
     log.debug("deleteEventsTo persistenceId [{}], toSequenceNr [{}]", persistenceId, toSequenceNr)
@@ -90,8 +91,10 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
   /**
    * Delete all events related to one single `persistenceId`. Snapshots are not deleted.
    *
-   * With `check-expiry` enabled and the expiry of all events passed, the entity already starts from 0. The expired
-   * events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`.
+   * With `check-expiry` enabled, when the expiry of all events has passed, the entity already starts from 0. The
+   * expired events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`. This does not
+   * apply after an expiry set with `resetSequenceNumber = false`, because the expiry marker on the highest event then
+   * keeps the sequence number.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -107,8 +110,10 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
   /**
    * Delete all events related to the given list of `persistenceIds`. Snapshots are not deleted.
    *
-   * With `check-expiry` enabled and the expiry of all events passed, the entity already starts from 0. The expired
-   * events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`.
+   * With `check-expiry` enabled, when the expiry of all events has passed, the entity already starts from 0. The
+   * expired events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`. This does not
+   * apply after an expiry set with `resetSequenceNumber = false`, because the expiry marker on the highest event then
+   * keeps the sequence number.
    *
    * @param persistenceIds
    *   the persistence ids to delete for
@@ -223,6 +228,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    * Calling this method again deletes what is left. Do not start an entity with this persistence id until a call of
    * this method has succeeded. Until then, the remaining events can recover the entity to a state that is not valid, or
    * make its event handler fail during recovery.
+   *
+   * The events are deleted as with `deleteAllEvents`, also when the expiry of all events has passed.
    *
    * @param persistenceId
    *   the persistence id to delete for
