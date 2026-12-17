@@ -618,15 +618,17 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
               if (update.marker) s"SET $ExpiryMarker = :expiry REMOVE $Expiry"
               else s"SET $Expiry = :expiry REMOVE $ExpiryMarker"
 
-            TransactWriteItem.builder
-              .update(
-                Update.builder
-                  .tableName(settings.journalTable)
-                  .key(pk(persistenceId, update.seqNr))
-                  .updateExpression(updateExpression)
-                  .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(update.expiry.toString)).asJava)
-                  .build())
-              .build()
+            val itemUpdate = Update.builder
+              .tableName(settings.journalTable)
+              .key(pk(persistenceId, update.seqNr))
+              .updateExpression(updateExpression)
+              .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(update.expiry.toString)).asJava)
+            // Time to Live can remove the highest item between the query and this write. Without the condition, the
+            // update creates the item again without a timestamp, see highestItemWithoutTimestamp. With it, the call
+            // fails, and a new call sets the marker on the item that is the highest then.
+            if (update.marker) itemUpdate.conditionExpression(s"attribute_exists($SeqNr)")
+
+            TransactWriteItem.builder.update(itemUpdate.build()).build()
           }
 
         val request = TransactWriteItemsRequest
