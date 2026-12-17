@@ -523,7 +523,16 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         toSeqNr <- highestSeqNrForDelete
         // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
         // toSequenceNr have already been deleted
-        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else deleteInBatches(fromSeqNr, toSeqNr)
+        _ <-
+          if (toSeqNr <= 0 || toSeqNr < fromSeqNr) {
+            log.debug(
+              "No events to delete for persistenceId [{}], lowest sequence nr [{}], to sequence nr [{}]",
+              persistenceId,
+              fromSeqNr,
+              toSeqNr)
+            Future.unit
+          } else
+            deleteInBatches(fromSeqNr, toSeqNr)
       } yield ()
 
     result
