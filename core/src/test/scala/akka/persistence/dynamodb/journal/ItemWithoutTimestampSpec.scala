@@ -106,10 +106,11 @@ class ItemWithoutTimestampSpec
   private def failureMessage(result: Future[Done]): String =
     result.failed.futureValue.getMessage
 
-  // the failure message of a replay of all events, or the highest sequence number when the replay succeeds
-  private def replayOutcome(pid: String): String = {
+  // the failure message of a replay, or the highest sequence number when the replay succeeds. -1 replays only the
+  // last event.
+  private def replayOutcome(pid: String, fromSequenceNr: Long = 1): String = {
     val probe = createTestProbe[Any]()
-    journal ! ReplayMessages(1, Long.MaxValue, Long.MaxValue, pid, probe.ref.toClassic)
+    journal ! ReplayMessages(fromSequenceNr, Long.MaxValue, Long.MaxValue, pid, probe.ref.toClassic)
     val outcome = probe
       .fishForMessagePF(probe.remainingOrDefault) {
         case _: ReplayedMessage                            => FishingOutcomes.continueAndIgnore
@@ -189,6 +190,8 @@ class ItemWithoutTimestampSpec
         withClue(s"$pid: ") {
           val message = s"The highest journal item of persistenceId [$pid], sequence number [5], has no timestamp."
           replayOutcome(pid) should startWith(message)
+          replayOutcome(pid, fromSequenceNr = 4) should startWith(message)
+          replayOutcome(pid, fromSequenceNr = -1) should startWith(message)
           failureMessage(cleanup.deleteEventsTo(pid, 5)) should startWith(message)
           failureMessage(cleanup.setExpiryForEvents(pid, 5, future)) should startWith(message)
           failureMessage(cleanup.deleteAllEvents(pid, resetSequenceNumber = false)) should startWith(message)

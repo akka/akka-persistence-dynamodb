@@ -101,6 +101,19 @@ class EventSourcedCleanupRangeSpec
       expectRecovered(pid2, "1", 1L)
     }
 
+    "do nothing in deleteEventsTo after all events have expired" in {
+      val cleanup = new EventSourcedCleanup(system)
+      val past = Instant.now().minusSeconds(1)
+      val pid = nextPid()
+      persistEvents(pid, 3)
+      cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = true, past).futureValue
+
+      cleanup.deleteEventsTo(pid, 2).futureValue shouldBe Done
+      cleanup.deleteEventsTo(pid, 1000).futureValue shouldBe Done
+      seqNrs(pid) shouldBe Seq(1L, 2L, 3L)
+      expectRecovered(pid, "", 0L)
+    }
+
     "delete events to a sequence number above the highest" in {
       import akka.persistence.dynamodb.internal.JournalAttributes._
 
