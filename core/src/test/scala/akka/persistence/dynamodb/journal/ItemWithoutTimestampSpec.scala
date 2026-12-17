@@ -27,6 +27,7 @@ import akka.persistence.dynamodb.TestConfig
 import akka.persistence.dynamodb.TestData
 import akka.persistence.dynamodb.TestDbLifecycle
 import akka.persistence.dynamodb.cleanup.scaladsl.EventSourcedCleanup
+import akka.persistence.dynamodb.internal.InstantFactory
 import akka.persistence.dynamodb.internal.JournalAttributes._
 import akka.persistence.dynamodb.query.scaladsl.DynamoDBReadJournal
 import akka.persistence.query.PersistenceQuery
@@ -35,6 +36,7 @@ import org.scalatest.wordspec.AnyWordSpecLike
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue
 import software.amazon.awssdk.services.dynamodb.model.DeleteItemRequest
 import software.amazon.awssdk.services.dynamodb.model.PutItemRequest
+import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 
 class ItemWithoutTimestampSpec
     extends ScalaTestWithActorTestKit(TestConfig.config)
@@ -192,6 +194,31 @@ class ItemWithoutTimestampSpec
           failureMessage(cleanup.deleteAllEvents(pid, resetSequenceNumber = false)) should startWith(message)
           failureMessage(cleanup.setExpiryForAllEvents(pid, resetSequenceNumber = false, future)) should startWith(
             message)
+        }
+      }
+    }
+
+    "keep the sequence number after the repair that the error describes" in {
+      Seq(tombstone, expiry, expiryMarker).foreach { attribute =>
+        withClue(s"${attribute._1}: ") {
+          val pid = nextPid()
+          persistEvents(pid, 3)
+          writeItemWithoutTimestamp(pid, 5, attribute)
+          replayOutcome(pid) should include(s"set the attribute [$Deleted] to true")
+
+          val repair = UpdateItemRequest.builder
+            .tableName(settings.journalTable)
+            .key(key(pid, 5).asJava)
+            .updateExpression(s"SET $Deleted = :del, $Timestamp = :ts")
+            .expressionAttributeValues(Map(
+              ":del" -> AttributeValue.fromBool(true),
+              ":ts" -> AttributeValue.fromN(InstantFactory.toEpochMicros(InstantFactory.now()).toString)).asJava)
+            .build
+          client.updateItem(repair).asScala.futureValue
+
+          replayOutcome(pid) shouldBe "RecoverySuccess(5)"
+          eventSeqNrs(pid) shouldBe Seq(1L, 2L, 3L)
+          expectRecovered(pid, "1|2|3", 5L)
         }
       }
     }

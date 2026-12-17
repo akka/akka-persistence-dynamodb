@@ -69,8 +69,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     new IllegalStateException(
       s"The highest journal item of persistenceId [$persistenceId], sequence number [$seqNr], has no timestamp. " +
       "It is not an event, so the highest sequence number is not known. Delete the item to continue from the " +
-      s"highest event, or add the attribute [${JournalAttributes.Timestamp}] in epoch microseconds to keep the " +
-      "sequence number.")
+      s"highest event, or set the attribute [${JournalAttributes.Deleted}] to true and add the attribute " +
+      s"[${JournalAttributes.Timestamp}] in epoch microseconds to keep the sequence number.")
 }
 
 /**
