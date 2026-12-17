@@ -26,6 +26,7 @@ import com.typesafe.config.Config
 import org.scalatest.Inspectors
 import org.scalatest.OptionValues
 import org.slf4j.event.Level
+import software.amazon.awssdk.services.dynamodb.model.ResourceNotFoundException
 
 object EventSourcedCleanupSpec {
   val config: Config = ConfigFactory
@@ -34,8 +35,14 @@ object EventSourcedCleanupSpec {
     akka.persistence.dynamodb.cleanup {
       log-progress-every = 2
     }
+
+    dynamodb-missing-snapshot-table = $${akka.persistence.dynamodb}
+    dynamodb-missing-snapshot-table.snapshot.table = "missing_snapshot"
+    dynamodb-missing-journal-table = $${akka.persistence.dynamodb}
+    dynamodb-missing-journal-table.journal.table = "missing_event_journal"
   """)
     .withFallback(TestConfig.config)
+    .resolve()
 }
 
 class EventSourcedCleanupSpec
@@ -48,6 +55,23 @@ class EventSourcedCleanupSpec
     with LogCapturing {
 
   override def typedSystem: ActorSystem[_] = system
+
+  // events 1 to 10 with a snapshot at event 3
+  private def persistEventsWithSnapshot(pid: String): Unit = {
+    val ackProbe = createTestProbe[Done]()
+    val p = spawn(Behaviors.setup[Persister.Command] { context =>
+      Persister
+        .eventSourcedBehavior(PersistenceId.ofUniqueId(pid), context)
+        .snapshotWhen((_, event, _) => event.toString.contains("snap"))
+    })
+
+    (1 to 10).foreach { n =>
+      p ! Persister.PersistWithAck(if (n == 3) s"$n-snap" else n, ackProbe.ref)
+      ackProbe.expectMessage(Done)
+    }
+
+    testKit.stop(p)
+  }
 
   "EventSourcedCleanup" must {
     "delete all events for one persistenceId" in {
@@ -338,6 +362,95 @@ class EventSourcedCleanupSpec
         p ! Persister.GetSeqNr(seqNrProbe.ref)
         seqNrProbe.expectMessage(0L)
       }
+    }
+
+    "keep all data when deleteAll fails to delete the snapshot" in {
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-snapshot-table.cleanup")
+      failingCleanup.deleteAll(pid, resetSequenceNumber = true).failed.futureValue shouldBe a[ResourceNotFoundException]
+
+      getEventItemsFor(pid).size shouldBe 10
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteAll(pid, resetSequenceNumber = true).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(0L)
+    }
+
+    "delete the snapshot before the events in deleteAll" in {
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      failingCleanup
+        .deleteAll(pid, resetSequenceNumber = false)
+        .failed
+        .futureValue shouldBe a[ResourceNotFoundException]
+
+      getSnapshotItemFor(pid) shouldBe None
+      getEventItemsFor(pid).size shouldBe 10
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      // the snapshot is gone, so the state comes from replaying all events
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.deleteAll(pid, resetSequenceNumber = false).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+    }
+
+    "stop at the first failed persistence id in deleteAll for a list" in {
+      val stateProbe = createTestProbe[String]()
+      val pidA = nextPid()
+      val pidB = nextPid()
+      persistEventsWithSnapshot(pidA)
+      persistEventsWithSnapshot(pidB)
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      LoggingTestKit
+        .error(s"Cleanup deleteAll failed for persistenceId [$pidA], [1] of [2].")
+        .withCause[ResourceNotFoundException]
+        .expect {
+          failingCleanup
+            .deleteAll(Vector(pidA, pidB), resetSequenceNumber = false)
+            .failed
+            .futureValue shouldBe a[ResourceNotFoundException]
+        }
+
+      // the snapshot step ran for pidA before its event step failed
+      getSnapshotItemFor(pidA) shouldBe None
+      // pidB was not processed, otherwise its snapshot would be deleted too
+      getSnapshotItemFor(pidB) shouldBe defined
+
+      val p2 = spawn(Persister(pidB))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
     }
 
     // TODO: Delete before timestamp operations.
@@ -1614,6 +1727,118 @@ class EventSourcedCleanupSpec
       stateProbe.expectMessage((1 to n).map(i => if (i == s) s"$i-snap" else i).mkString("|"))
       persister2 ! Persister.GetSeqNr(seqNrProbe.ref)
       seqNrProbe.expectMessage(n.toLong) // not expired yet
+    }
+
+    "keep all data when setExpiryForAllEventsAndSnapshot fails to set the snapshot expiry" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val expiryTimestamp = Instant.now().minusSeconds(1) // already expired
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-snapshot-table.cleanup")
+      failingCleanup
+        .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = true, expiryTimestamp)
+        .failed
+        .futureValue shouldBe a[ResourceNotFoundException]
+
+      val eventItems = getEventItemsFor(pid)
+      eventItems.size shouldBe 10
+      forAll(eventItems) { eventItem =>
+        eventItem.get(Expiry) shouldBe None
+        eventItem.get(ExpiryMarker) shouldBe None
+      }
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = true, expiryTimestamp).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(0L)
+    }
+
+    "set the snapshot expiry before the event expiry in setExpiryForAllEventsAndSnapshot" in {
+      import akka.persistence.dynamodb.internal.JournalAttributes._
+
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      persistEventsWithSnapshot(pid)
+
+      val expiryTimestamp = Instant.now().minusSeconds(1) // already expired
+
+      val failingCleanup = new EventSourcedCleanup(system, "dynamodb-missing-journal-table.cleanup")
+      failingCleanup
+        .setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp)
+        .failed
+        .futureValue shouldBe a[ResourceNotFoundException]
+
+      val snapshotItem = getSnapshotItemFor(pid).value
+      snapshotItem.get(Expiry).value.n.toLong shouldBe expiryTimestamp.getEpochSecond
+
+      val eventItems = getEventItemsFor(pid)
+      eventItems.size shouldBe 10
+      forAll(eventItems) { eventItem =>
+        eventItem.get(Expiry) shouldBe None
+        eventItem.get(ExpiryMarker) shouldBe None
+      }
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      // the snapshot has expired, so the state comes from replaying all events
+      stateProbe.expectMessage("1|2|3-snap|4|5|6|7|8|9|10")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+      testKit.stop(p2)
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp).futureValue
+
+      val p3 = spawn(Persister(pid))
+      p3 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("")
+      p3 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(10L)
+    }
+
+    "not create a snapshot item in setExpiryForAllEventsAndSnapshot when there is no snapshot" in {
+      val ackProbe = createTestProbe[Done]()
+      val stateProbe = createTestProbe[String]()
+      val seqNrProbe = createTestProbe[Long]()
+      val pid = nextPid()
+      val p = spawn(Persister(pid))
+
+      (1 to 3).foreach { n =>
+        p ! Persister.PersistWithAck(n, ackProbe.ref)
+        ackProbe.expectMessage(Done)
+      }
+
+      testKit.stop(p)
+
+      val expiryTimestamp = Instant.now().plusSeconds(60) // not expired yet
+
+      val cleanup = new EventSourcedCleanup(system)
+      cleanup.setExpiryForAllEventsAndSnapshot(pid, resetSequenceNumber = false, expiryTimestamp).futureValue
+
+      getSnapshotItemFor(pid) shouldBe None
+
+      val p2 = spawn(Persister(pid))
+      p2 ! Persister.GetState(stateProbe.ref)
+      stateProbe.expectMessage("1|2|3")
+      p2 ! Persister.GetSeqNr(seqNrProbe.ref)
+      seqNrProbe.expectMessage(3L)
     }
 
     "set expiry for all events and snapshots for multiple persistence ids" in {

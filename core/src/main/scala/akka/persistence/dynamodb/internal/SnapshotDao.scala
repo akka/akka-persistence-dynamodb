@@ -398,25 +398,23 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
       expiryTimestamp: Instant): Future[Unit] = {
     import SnapshotAttributes._
 
-    val (condition, attributes) = criteriaCondition(criteria)
+    val (criteriaConditionExpression, attributes) = criteriaCondition(criteria)
+
+    // without attribute_exists, the update creates an item that holds only the expiry when there is no snapshot
+    val condition =
+      if (criteriaConditionExpression.isEmpty) s"attribute_exists($Pid)"
+      else s"attribute_exists($Pid) AND $criteriaConditionExpression"
 
     attributes.put(":expiry", AttributeValue.fromN(expiryTimestamp.getEpochSecond.toString))
 
-    val request = {
-      val builder = UpdateItemRequest.builder
-        .tableName(settings.snapshotTable)
-        .key(Map(Pid -> AttributeValue.fromS(persistenceId)).asJava)
-        .updateExpression(s"SET $Expiry = :expiry")
-        .expressionAttributeValues(attributes)
-        .returnConsumedCapacity(ReturnConsumedCapacity.TOTAL)
-      if (condition.nonEmpty) {
-        builder
-          .conditionExpression(condition)
-          .build()
-      } else {
-        builder.build()
-      }
-    }
+    val request = UpdateItemRequest.builder
+      .tableName(settings.snapshotTable)
+      .key(Map(Pid -> AttributeValue.fromS(persistenceId)).asJava)
+      .updateExpression(s"SET $Expiry = :expiry")
+      .conditionExpression(condition)
+      .expressionAttributeValues(attributes)
+      .returnConsumedCapacity(ReturnConsumedCapacity.TOTAL)
+      .build()
 
     val result = client.updateItem(request).asScala
 
@@ -432,7 +430,7 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 
     result
       .map(_ => ())(ExecutionContext.parasitic)
-      // ignore if the criteria conditional check failed
+      // ignore if there is no snapshot or the criteria conditional check failed
       .recover {
         case _: ConditionalCheckFailedException => ()
         case e: CompletionException =>

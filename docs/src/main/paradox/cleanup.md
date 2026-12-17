@@ -36,7 +36,11 @@ after they have expired. The TTL attribute to use for the journal or snapshot ta
 
 When running an operation with `EventSourcedCleanup` that deletes all events for a persistence id, the actor with that
 persistence id must not be running! If the actor is restarted, it would be recovered to the wrong state, since the
-stored events have been deleted. Deleting events before snapshot can still be used while the actor is running.
+stored events have been deleted. Once an operation that deletes or sets expiry for all events of a persistence id has
+started, do not start the actor with that persistence id until the operation has succeeded. If the operation fails,
+run it again. Until it has succeeded, the events that remain can recover the actor to a state that is not valid, or
+make its event handler fail during recovery. Deleting events before snapshot can still be used while the actor is
+running.
 
 @@@
 

@@ -33,9 +33,10 @@ import akka.persistence.dynamodb.cleanup.scaladsl
  * WARNING: reusing the same `persistenceId` after resetting the sequence number should be avoided, since it might be
  * confusing to reuse the same sequence number for new events.
  *
- * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. It's possible
- * to parallelize the deletes by running several cleanup operations at the same time, each operating on different sets
- * of `persistenceIds`.
+ * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. If the
+ * operation fails for one persistence id, the returned `CompletionStage` fails and the persistence ids after it in the
+ * list are not processed. The persistence ids before it are processed completely. It is possible to parallelize the
+ * deletes by running several cleanup operations at the same time, each operating on different sets of `persistenceIds`.
  */
 @ApiMayChange
 final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup) {
@@ -160,6 +161,11 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
 
   /**
    * Delete everything related to one single `persistenceId`. All events and snapshots are deleted.
+   *
+   * The snapshot is deleted before the events. When the returned `CompletionStage` fails, events can remain in the
+   * journal. Calling this method again deletes what is left. Do not start an entity with this persistence id until a
+   * call of this method has succeeded. Until then, the remaining events can recover the entity to a state that is not
+   * valid, or make its event handler fail during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -379,6 +385,12 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
    *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not
+   * start an entity with this persistence id until a call of this method has succeeded. Until then, after the expiry
+   * time, the events without expiry can recover the entity to a state that is not valid, or make its event handler fail
+   * during recovery.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -396,6 +408,12 @@ final class EventSourcedCleanup private (delegate: scaladsl.EventSourcedCleanup)
 
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
+   *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `CompletionStage` fails,
+   * events without expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not
+   * start an entity with this persistence id until a call of this method has succeeded. Until then, after the expiry
+   * time, the events without expiry can recover the entity to a state that is not valid, or make its event handler fail
+   * during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for

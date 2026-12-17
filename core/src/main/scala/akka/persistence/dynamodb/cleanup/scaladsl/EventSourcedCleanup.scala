@@ -11,6 +11,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Failure
 import scala.util.Success
+import scala.util.control.NonFatal
 
 import akka.Done
 import akka.actor.ClassicActorSystemProvider
@@ -39,9 +40,10 @@ import org.slf4j.LoggerFactory
  * WARNING: reusing the same `persistenceId` after resetting the sequence number should be avoided, since it might be
  * confusing to reuse the same sequence number for new events.
  *
- * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. It's possible
- * to parallelize the deletes by running several cleanup operations at the same time, each operating on different sets
- * of `persistenceIds`.
+ * When a list of `persistenceIds` are given, they are deleted sequentially in the same order as the list. If the
+ * operation fails for one persistence id, the returned `Future` fails and the persistence ids after it in the list are
+ * not processed. The persistence ids before it are processed completely. It is possible to parallelize the deletes by
+ * running several cleanup operations at the same time, each operating on different sets of `persistenceIds`.
  */
 @ApiMayChange
 final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, configPath: String) {
@@ -207,6 +209,11 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
   /**
    * Delete everything related to one single `persistenceId`. All events and snapshots are deleted.
    *
+   * The snapshot is deleted before the events. When the returned `Future` fails, events can remain in the journal.
+   * Calling this method again deletes what is left. Do not start an entity with this persistence id until a call of
+   * this method has succeeded. Until then, the remaining events can recover the entity to a state that is not valid, or
+   * make its event handler fail during recovery.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -214,8 +221,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    */
   def deleteAll(persistenceId: String, resetSequenceNumber: Boolean): Future[Done] = {
     for {
-      _ <- deleteAllEvents(persistenceId, resetSequenceNumber)
       _ <- deleteSnapshot(persistenceId)
+      _ <- deleteAllEvents(persistenceId, resetSequenceNumber)
     } yield Done
   }
 
@@ -462,6 +469,11 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
    *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `Future` fails, events without
+   * expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not start an entity
+   * with this persistence id until a call of this method has succeeded. Until then, after the expiry time, the events
+   * without expiry can recover the entity to a state that is not valid, or make its event handler fail during recovery.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -474,13 +486,18 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
       resetSequenceNumber: Boolean,
       expiryTimestamp: Instant): Future[Done] = {
     for {
-      _ <- setExpiryForAllEvents(persistenceId, resetSequenceNumber, expiryTimestamp)
       _ <- setExpiryForSnapshot(persistenceId, expiryTimestamp)
+      _ <- setExpiryForAllEvents(persistenceId, resetSequenceNumber, expiryTimestamp)
     } yield Done
   }
 
   /**
    * Set expiry for everything related to a single persistence id. All events and the snapshot have expiry set.
+   *
+   * The expiry of the snapshot is set before the expiry of the events. When the returned `Future` fails, events without
+   * expiry can remain in the journal. Calling this method again sets the expiry on what is left. Do not start an entity
+   * with this persistence id until a call of this method has succeeded. Until then, after the expiry time, the events
+   * without expiry can recover the entity to a state that is not valid, or make its event handler fail during recovery.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -544,23 +561,30 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
 
     def loop(remaining: List[String], n: Int): Future[Done] = {
       remaining match {
-        case Nil => Future.successful(Done)
+        case Nil         => Future.successful(Done)
         case pid :: tail =>
-          pidOperation(pid).flatMap { _ =>
-            if (n % settings.cleanupSettings.logProgressEvery == 0)
-              log.info("Cleanup {} [{}] of [{}].", operationName, n, size)
-            loop(tail, n + 1)
+          // a synchronous throw becomes a failed Future, so that it is logged with the persistence id
+          val pidResult =
+            try pidOperation(pid)
+            catch {
+              case NonFatal(e) => Future.failed(e)
+            }
+          pidResult.transformWith {
+            case Success(_) =>
+              if (n % settings.cleanupSettings.logProgressEvery == 0)
+                log.info("Cleanup {} [{}] of [{}].", operationName, n, size)
+              loop(tail, n + 1)
+            case Failure(e) =>
+              log.error(s"Cleanup $operationName failed for persistenceId [$pid], [$n] of [$size].", e)
+              Future.failed(e)
           }
       }
     }
 
     val result = loop(persistenceIds.toList, n = 1)
 
-    result.onComplete {
-      case Success(_) =>
-        log.info("Cleanup completed {} of [{}] persistenceId.", operationName, size)
-      case Failure(e) =>
-        log.error(s"Cleanup {$operationName} failed.", e)
+    result.foreach { _ =>
+      log.info("Cleanup completed {} of [{}] persistenceId.", operationName, size)
     }
 
     result
