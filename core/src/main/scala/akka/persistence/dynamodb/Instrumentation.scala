@@ -49,7 +49,7 @@ trait Instrumentation {
   def loadEventCalled(persistenceId: String, sequenceNumber: Long): AnyRef
 
   /**
-   * Called when persisting events.
+   * Called when the journal is asked to persist events, before it serializes and writes them.
    *
    * The returned context object is passed to subsequent calls for this event and may be accessed concurrently on
    * different threads.
