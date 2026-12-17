@@ -103,6 +103,13 @@ class EventsBySliceSpec
     instrumentation.probe.expectMessageType[EventsByPersistenceIdCalled] // by spawning the persister
     val probe = createTestProbe[Done]()
     val sinkProbe = TestSink[EventEnvelope[String]]()(system.classicSystem)
+
+    // WriteEventsCalled comes before the write. The persister stashes Ping until its
+    // pending persists are done, so the reply comes after the last write.
+    def awaitPersisted(): Unit = {
+      persister ! Ping(probe.ref)
+      probe.expectMessage(Done)
+    }
   }
 
   List[QueryType](Current, Live).foreach { queryType =>
@@ -134,6 +141,7 @@ class EventsBySliceSpec
           persister ! Persist(s"e-$i")
           instrumentation.probe.expectMessageType[WriteEventsCalled]
         }
+        awaitPersisted()
         val result: TestSubscriber.Probe[EventEnvelope[String]] =
           doQuery(entityType, slice, slice, NoOffset)
             .runWith(sinkProbe)
@@ -164,6 +172,7 @@ class EventsBySliceSpec
           persister ! Persist(s"e-$i")
           instrumentation.probe.expectMessageType[WriteEventsCalled]
         }
+        awaitPersisted()
 
         val result: TestSubscriber.Probe[EventEnvelope[String]] =
           doQuery(entityType, slice, slice, NoOffset)
@@ -206,6 +215,7 @@ class EventsBySliceSpec
           persister ! PersistAll(List(s"e-$i-$n", s"e-$i-${n + 1}"))
           instrumentation.probe.expectMessageType[WriteEventsCalled]
         }
+        awaitPersisted()
         val result: TestSubscriber.Probe[EventEnvelope[String]] =
           doQuery(entityType, slice, slice, NoOffset, queryWithSmallBuffer)
             .runWith(sinkProbe)
