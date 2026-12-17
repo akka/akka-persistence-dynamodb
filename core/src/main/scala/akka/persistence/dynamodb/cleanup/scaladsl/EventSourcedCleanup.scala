@@ -37,6 +37,9 @@ import org.slf4j.LoggerFactory
  * If `resetSequenceNumber` is `true` then an entity created with the same `persistenceId` will start from 0. Otherwise
  * it will continue from the latest highest used sequence number.
  *
+ * Setting an expiry on events or a snapshot does not move an existing expiry to a later time. An event or a snapshot
+ * that already expires earlier keeps its expiry.
+ *
  * WARNING: reusing the same `persistenceId` after resetting the sequence number should be avoided, since it might be
  * confusing to reuse the same sequence number for new events.
  *
@@ -76,7 +79,9 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    * @param persistenceId
    *   the persistence id to delete for
    * @param toSequenceNr
-   *   sequence nr (inclusive) to delete up to
+   *   sequence nr (inclusive) to delete up to. A value above the highest sequence number of the persistence id is
+   *   treated as the highest. `Long.MaxValue` gives the same result as `deleteAllEvents` with `resetSequenceNumber` set
+   *   to `false`, which also deletes the events when the expiry of all events has passed.
    */
   def deleteEventsTo(persistenceId: String, toSequenceNr: Long): Future[Done] = {
     log.debug("deleteEventsTo persistenceId [{}], toSequenceNr [{}]", persistenceId, toSequenceNr)
@@ -85,6 +90,11 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
 
   /**
    * Delete all events related to one single `persistenceId`. Snapshots are not deleted.
+   *
+   * With `check-expiry` enabled, when the expiry of all events has passed, the entity already starts from 0. The
+   * expired events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`. This does not
+   * apply after an expiry set with `resetSequenceNumber = false`, because the expiry marker on the highest event then
+   * keeps the sequence number.
    *
    * @param persistenceId
    *   the persistence id to delete for
@@ -99,6 +109,11 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
 
   /**
    * Delete all events related to the given list of `persistenceIds`. Snapshots are not deleted.
+   *
+   * With `check-expiry` enabled, when the expiry of all events has passed, the entity already starts from 0. The
+   * expired events are deleted then, and no tombstone is kept, even if `resetSequenceNumber` is `false`. This does not
+   * apply after an expiry set with `resetSequenceNumber = false`, because the expiry marker on the highest event then
+   * keeps the sequence number.
    *
    * @param persistenceIds
    *   the persistence ids to delete for
@@ -214,6 +229,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    * this method has succeeded. Until then, the remaining events can recover the entity to a state that is not valid, or
    * make its event handler fail during recovery.
    *
+   * The events are deleted as with `deleteAllEvents`, also when the expiry of all events has passed.
+   *
    * @param persistenceId
    *   the persistence id to delete for
    * @param resetSequenceNumber
@@ -245,7 +262,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    * @param persistenceId
    *   the persistence id to set expiry for
    * @param toSequenceNr
-   *   sequence number (inclusive) to set expiry
+   *   sequence number (inclusive) to set expiry. A value above the highest sequence number of the persistence id is
+   *   treated as the highest.
    * @param expiryTimestamp
    *   expiration timestamp to set on selected events
    */
@@ -262,7 +280,8 @@ final class EventSourcedCleanup(systemProvider: ClassicActorSystemProvider, conf
    * @param persistenceId
    *   the persistence id to set expiry for
    * @param toSequenceNr
-   *   sequence number (inclusive) to set expiry
+   *   sequence number (inclusive) to set expiry. A value above the highest sequence number of the persistence id is
+   *   treated as the highest.
    * @param timeToLive
    *   time-to-live duration from now
    */

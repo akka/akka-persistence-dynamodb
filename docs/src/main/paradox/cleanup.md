@@ -24,6 +24,10 @@ after they have expired. The TTL attribute to use for the journal or snapshot ta
 
 [ttl]: https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/TTL.html
 
+Setting an expiry does not move an existing expiry to a later time. An event or a snapshot that already expires earlier
+keeps its expiry. When the expiry of all events of a persistence id has passed, deleting all its events also deletes
+the stored events that DynamoDB has not removed yet.
+
 @apidoc[EventSourcedCleanup] operations include:
 
 * Delete or set expiry for all events and snapshots for one or many persistence ids

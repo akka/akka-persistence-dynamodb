@@ -637,12 +637,10 @@ class DynamoDBJournalWithTTLForDeletesSpec
       eventItems.size shouldBe 5
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < 3) {
+        // no expiry marker at 3, because later events keep track of the highest sequence number
+        if (seqNr <= 3) {
           eventItem.get(Expiry).value.n.toLong should (be <= now and be > now - 10) // within 10s
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == 3) { // expiry marker at 3
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong should (be <= now and be > now - 10) // within 10s
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -676,12 +674,10 @@ class DynamoDBJournalWithTTLForDeletesSpec
       eventItems.size shouldBe 5
       forAll(eventItems) { eventItem =>
         val seqNr = eventItem.get(SeqNr).fold(0L)(_.n.toLong)
-        if (seqNr < 3) {
+        // no expiry marker at 3, because later events keep track of the highest sequence number
+        if (seqNr <= 3) {
           eventItem.get(Expiry).value.n.toLong should (be <= now and be > now - 10) // within 10s
           eventItem.get(ExpiryMarker) shouldBe None
-        } else if (seqNr == 3) { // expiry marker at 3
-          eventItem.get(Expiry) shouldBe None
-          eventItem.get(ExpiryMarker).value.n.toLong should (be <= now and be > now - 10) // within 10s
         } else {
           eventItem.get(Expiry) shouldBe None
           eventItem.get(ExpiryMarker) shouldBe None
@@ -769,7 +765,7 @@ class DynamoDBJournalWithTTLForDeletesSpec
       probe.expectMsg(replayedMessage(4))
       probe.expectMsg(RecoverySuccess(5))
 
-      // expiry marker at 3
+      // events 1 to 3 have expired, and later events keep track of the highest sequence number
       journal ! ReplayMessages(-1, 3, Long.MaxValue, pid, probe.ref)
       probe.expectMsg(RecoverySuccess(5))
     }

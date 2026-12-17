@@ -401,9 +401,11 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
     val (criteriaConditionExpression, attributes) = criteriaCondition(criteria)
 
     // without attribute_exists, the update creates an item that holds only the expiry when there is no snapshot
+    // keep an earlier expiry, so that a snapshot whose expiry has passed stays deleted
+    val snapshotCondition = s"attribute_exists($Pid) AND (attribute_not_exists($Expiry) OR $Expiry > :expiry)"
     val condition =
-      if (criteriaConditionExpression.isEmpty) s"attribute_exists($Pid)"
-      else s"attribute_exists($Pid) AND $criteriaConditionExpression"
+      if (criteriaConditionExpression.isEmpty) snapshotCondition
+      else s"$snapshotCondition AND $criteriaConditionExpression"
 
     attributes.put(":expiry", AttributeValue.fromN(expiryTimestamp.getEpochSecond.toString))
 
@@ -430,7 +432,7 @@ import software.amazon.awssdk.services.dynamodb.model.UpdateItemRequest
 
     result
       .map(_ => ())(ExecutionContext.parasitic)
-      // ignore if there is no snapshot or the criteria conditional check failed
+      // ignore if there is no snapshot, the criteria conditional check failed, or the snapshot already expires earlier
       .recover {
         case _: ConditionalCheckFailedException => ()
         case e: CompletionException =>
