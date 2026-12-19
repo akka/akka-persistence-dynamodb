@@ -117,6 +117,9 @@ with a particular prefix:
 The @ref[EventSourcedCleanup tool](cleanup.md#event-sourced-cleanup-tool) can also be used to set an expiration
 timestamp on events or snapshots.
 
+Setting an expiry on events or snapshots, from a delete or from the cleanup tool, does not move an existing expiry to a
+later time.
+
 An expiry marker is kept in the event journal when all events for a persistence id have been marked for expiration, in
 the same way that a tombstone record is used for hard deletes. This expiry marker keeps track of the latest sequence
 number so that subsequent events don't reuse the same sequence numbers for events that have expired.

@@ -57,6 +57,20 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
   private val log: Logger = LoggerFactory.getLogger(classOf[JournalDao])
 
   private val base64Encoder = Base64.getEncoder
+
+  private final case class EventExpiry(seqNr: Long, expiry: Option[Long], expiryMarker: Option[Long])
+
+  private final case class EventExpiryUpdate(seqNr: Long, marker: Boolean, expiry: Long)
+
+  // An item without a timestamp is not an event. Earlier versions of the cleanup tool could write such items, for
+  // example a tombstone above the highest event. Reads treat them as deleted. When one is the highest item above
+  // sequence number 0, the next sequence number is not known, and reads of the highest sequence number fail.
+  def highestItemWithoutTimestamp(persistenceId: String, seqNr: Long): IllegalStateException =
+    new IllegalStateException(
+      s"The highest journal item of persistenceId [$persistenceId], sequence number [$seqNr], has no timestamp. " +
+      "It is not an event, so the highest sequence number is not known. Delete the item to continue from the " +
+      s"highest event, or set the attribute [${JournalAttributes.Deleted}] to true and add the attribute " +
+      s"[${JournalAttributes.Timestamp}] in epoch microseconds to keep the sequence number.")
 }
 
 /**
@@ -391,7 +405,12 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     val result =
       FirstUnexpiredItem(client, request, attributeValues, checkExpiry, now, settings.querySettings.bufferSize).map {
         _.fold((0L, Instant.EPOCH)) { item =>
-          (item.get(SeqNr).n().toLong, InstantFactory.fromEpochMicros(item.get(Timestamp).n().toLong))
+          val seqNr = item.get(SeqNr).n().toLong
+          Option(item.get(Timestamp)) match {
+            case Some(timestamp)    => (seqNr, InstantFactory.fromEpochMicros(timestamp.n().toLong))
+            case None if seqNr <= 0 => (0L, Instant.EPOCH)
+            case None               => throw highestItemWithoutTimestamp(persistenceId, seqNr)
+          }
         }
       }
 
@@ -406,7 +425,14 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       }(ExecutionContext.parasitic)
   }
 
-  private def readLowestSequenceNr(persistenceId: String): Future[Long] = {
+  private def readLowestSequenceNr(persistenceId: String): Future[Long] =
+    readStoredSequenceNr(persistenceId, lowest = true)
+
+  // unlike readHighestSequenceNr, this includes items whose expiry has passed
+  private def readHighestStoredSequenceNr(persistenceId: String): Future[Long] =
+    readStoredSequenceNr(persistenceId, lowest = false)
+
+  private def readStoredSequenceNr(persistenceId: String, lowest: Boolean): Future[Long] = {
     import JournalAttributes._
 
     val attributeValues = Map(":pid" -> AttributeValue.fromS(persistenceId)).asJava
@@ -417,7 +443,7 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       .keyConditionExpression(s"$Pid = :pid")
       .expressionAttributeValues(attributeValues)
       .projectionExpression(s"$SeqNr")
-      .scanIndexForward(true) // get first item (lowest sequence nr)
+      .scanIndexForward(lowest) // get first item (lowest or highest sequence nr)
       .limit(1)
       .build()
 
@@ -428,7 +454,10 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
     }
 
     if (log.isDebugEnabled)
-      result.foreach(seqNr => log.debug("Lowest sequence nr for persistenceId [{}]: [{}]", persistenceId, seqNr))
+      result.foreach { seqNr =>
+        val which = if (lowest) "Lowest" else "Highest stored"
+        log.debug("{} sequence nr for persistenceId [{}]: [{}]", which, persistenceId, seqNr)
+      }
 
     result
       .recoverWith { case c: CompletionException =>
@@ -446,9 +475,9 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       m
     }
 
-    def deleteBatch(from: Long, to: Long, lastBatch: Boolean): Future[Unit] = {
+    def deleteBatch(from: Long, to: Long, lastBatch: Boolean, keepTombstone: Boolean): Future[Unit] = {
       val result = {
-        val toSeqNr = if (lastBatch && !resetSequenceNumber) to - 1 else to
+        val toSeqNr = if (lastBatch && keepTombstone) to - 1 else to
         val deleteItems =
           (from to toSeqNr).map { seqNr =>
             TransactWriteItem
@@ -458,9 +487,12 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
           }
 
         val writeItems =
-          if (lastBatch && !resetSequenceNumber) {
+          if (lastBatch && keepTombstone) {
             // update last item instead of deleting, keeping it as a tombstone to keep track of latest seqNr even
             // though all events have been deleted
+            // the update creates the item when it is missing, for example removed by Time to Live, so set a
+            // timestamp, see highestItemWithoutTimestamp
+            val timestamp = AttributeValue.fromN(InstantFactory.toEpochMicros(InstantFactory.now()).toString)
             val deleteMarker =
               TransactWriteItem
                 .builder()
@@ -469,8 +501,8 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
                   .tableName(settings.journalTable)
                   .key(pk(persistenceId, to))
                   .updateExpression(
-                    s"SET $Deleted = :del REMOVE $EventPayload, $EventSerId, $EventSerManifest, $Writer, $MetaPayload, $MetaSerId, $MetaSerManifest")
-                  .expressionAttributeValues(Map(":del" -> AttributeValue.fromBool(true)).asJava)
+                    s"SET $Deleted = :del, $Timestamp = if_not_exists($Timestamp, :ts) REMOVE $EventPayload, $EventSerId, $EventSerManifest, $Writer, $MetaPayload, $MetaSerId, $MetaSerManifest")
+                  .expressionAttributeValues(Map(":del" -> AttributeValue.fromBool(true), ":ts" -> timestamp).asJava)
                   .build())
                 .build()
             deleteItems :+ deleteMarker
@@ -504,12 +536,13 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         }(ExecutionContext.parasitic)
     }
 
-    def deleteInBatches(from: Long, maxTo: Long): Future[Unit] = {
+    def deleteInBatches(from: Long, maxTo: Long, keepTombstone: Boolean): Future[Unit] = {
       if (from + TransactionBatchSize > maxTo) {
-        deleteBatch(from, maxTo, lastBatch = true)
+        deleteBatch(from, maxTo, lastBatch = true, keepTombstone)
       } else {
         val to = from + TransactionBatchSize - 1
-        deleteBatch(from, to, lastBatch = false).flatMap(_ => deleteInBatches(to + 1, maxTo))
+        deleteBatch(from, to, lastBatch = false, keepTombstone).flatMap(_ =>
+          deleteInBatches(to + 1, maxTo, keepTombstone))
       }
     }
 
@@ -521,9 +554,29 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       for {
         fromSeqNr <- lowestSequenceNrForDelete
         toSeqNr <- highestSeqNrForDelete
-        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
-        // toSequenceNr have already been deleted
-        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else deleteInBatches(fromSeqNr, toSeqNr)
+        // with check-expiry, the highest is 0 when all events have expired, but the expired items are still stored
+        expiredToSeqNr <-
+          if (toSequenceNr == Long.MaxValue && toSeqNr <= 0) readHighestStoredSequenceNr(persistenceId)
+          else Future.successful(0L)
+        _ <-
+          if (expiredToSeqNr > 0) {
+            // the expiry already gave up the sequence number, so delete all items and keep no tombstone
+            log.debug(
+              "All events have expired for persistenceId [{}], deleting stored events to sequence nr [{}]",
+              persistenceId,
+              expiredToSeqNr)
+            deleteInBatches(fromSeqNr, expiredToSeqNr, keepTombstone = false)
+          } else if (toSeqNr <= 0 || toSeqNr < fromSeqNr) {
+            // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
+            // toSequenceNr have already been deleted
+            log.debug(
+              "No events to delete for persistenceId [{}], lowest sequence nr [{}], to sequence nr [{}]",
+              persistenceId,
+              fromSeqNr,
+              toSeqNr)
+            Future.unit
+          } else
+            deleteInBatches(fromSeqNr, toSeqNr, keepTombstone = !resetSequenceNumber)
       } yield ()
 
     result
@@ -546,25 +599,36 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       m
     }
 
-    def updateBatch(fromSeqNr: Long, toSeqNr: Long, lastBatch: Boolean): Future[Unit] = {
+    // An expiry is not moved to a later time. An event that counts as deleted because its expiry, or expiry marker,
+    // has passed keeps that time, so that it is not visible again.
+    def expiryUpdate(item: EventExpiry, marker: Boolean): Option[EventExpiryUpdate] = {
+      val newExpiry =
+        (item.expiry ++ item.expiryMarker).foldLeft(expiryTimestamp.getEpochSecond)((a, b) => math.min(a, b))
+      val alreadySet =
+        if (marker) item.expiryMarker.contains(newExpiry) && item.expiry.isEmpty
+        else item.expiry.contains(newExpiry) && item.expiryMarker.isEmpty
+      if (alreadySet) None else Some(EventExpiryUpdate(item.seqNr, marker, newExpiry))
+    }
+
+    def updateBatch(batch: Seq[EventExpiryUpdate]): Future[Unit] = {
       val result = {
         val expireItems =
-          (fromSeqNr to toSeqNr).map { seqNr =>
-            // when not resetting sequence number, only mark last item with expiry, keeping it to track latest
+          batch.map { update =>
             val updateExpression =
-              if (lastBatch && !resetSequenceNumber && seqNr == toSeqNr) s"SET $ExpiryMarker = :expiry REMOVE $Expiry"
+              if (update.marker) s"SET $ExpiryMarker = :expiry REMOVE $Expiry"
               else s"SET $Expiry = :expiry REMOVE $ExpiryMarker"
 
-            TransactWriteItem.builder
-              .update(
-                Update.builder
-                  .tableName(settings.journalTable)
-                  .key(pk(persistenceId, seqNr))
-                  .updateExpression(updateExpression)
-                  .expressionAttributeValues(
-                    Map(":expiry" -> AttributeValue.fromN(expiryTimestamp.getEpochSecond.toString)).asJava)
-                  .build())
-              .build()
+            val itemUpdate = Update.builder
+              .tableName(settings.journalTable)
+              .key(pk(persistenceId, update.seqNr))
+              .updateExpression(updateExpression)
+              .expressionAttributeValues(Map(":expiry" -> AttributeValue.fromN(update.expiry.toString)).asJava)
+            // Time to Live can remove the highest item between the query and this write. Without the condition, the
+            // update creates the item again without a timestamp, see highestItemWithoutTimestamp. With it, the call
+            // fails, and a new call sets the marker on the item that is the highest then.
+            if (update.marker) itemUpdate.conditionExpression(s"attribute_exists($SeqNr)")
+
+            TransactWriteItem.builder.update(itemUpdate.build()).build()
           }
 
         val request = TransactWriteItemsRequest
@@ -580,10 +644,10 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
       if (log.isDebugEnabled()) {
         result.foreach { response =>
           log.debug(
-            "Updated expiry of events for persistenceId [{}], for sequence numbers [{}] to [{}], expiring at [{}], consumed [{}] WCU",
+            "Updated expiry of events for persistenceId [{}], for sequence numbers [{}] to [{}], expiring at [{}] or earlier, consumed [{}] WCU",
             persistenceId,
-            fromSeqNr,
-            toSeqNr,
+            batch.head.seqNr,
+            batch.last.seqNr,
             expiryTimestamp,
             response.consumedCapacity.iterator.asScala.map(_.capacityUnits.doubleValue()).sum)
         }
@@ -595,27 +659,61 @@ import software.amazon.awssdk.services.dynamodb.model.TransactionInProgressExcep
         }(ExecutionContext.parasitic)
     }
 
-    def updateInBatches(from: Long, maxTo: Long): Future[Unit] = {
-      if (from + TransactionBatchSize > maxTo) {
-        updateBatch(from, maxTo, lastBatch = true)
-      } else {
-        val to = from + TransactionBatchSize - 1
-        updateBatch(from, to, lastBatch = false).flatMap(_ => updateInBatches(to + 1, maxTo))
-      }
+    // Returns the number of updated items. The items are streamed, so that one page of the query and one batch are
+    // held in memory.
+    def updateInBatches(toSeqNr: Long, markLastItem: Boolean): Future[Int] = {
+      implicit val mat: ActorSystem[_] = system
+
+      val request = QueryRequest.builder
+        .tableName(settings.journalTable)
+        .consistentRead(true)
+        .keyConditionExpression(s"$Pid = :pid AND $SeqNr <= :to")
+        .expressionAttributeValues(
+          Map(":pid" -> AttributeValue.fromS(persistenceId), ":to" -> AttributeValue.fromN(toSeqNr.toString)).asJava)
+        .projectionExpression(s"$SeqNr, $Expiry, $ExpiryMarker")
+        .build()
+
+      Source
+        .fromPublisher(client.queryPaginator(request))
+        .mapConcat(_.items.iterator.asScala)
+        .map { item =>
+          Option(
+            EventExpiry(
+              seqNr = item.get(SeqNr).n().toLong,
+              expiry = Option(item.get(Expiry)).map(_.n().toLong),
+              expiryMarker = Option(item.get(ExpiryMarker)).map(_.n().toLong)))
+        }
+        // None marks the end, which concat only emits after the query has completed successfully
+        .concat(Source.single(None))
+        // hold back one item, to know if it is the last item
+        .statefulMap(() => Option.empty[EventExpiry])(
+          (previous, next) => (next, previous.flatMap(expiryUpdate(_, marker = markLastItem && next.isEmpty))),
+          _ => None)
+        .collect { case Some(update) => update }
+        .grouped(TransactionBatchSize)
+        .mapAsync(1)(batch => updateBatch(batch).map(_ => batch.size)(ExecutionContext.parasitic))
+        .runFold(0)(_ + _)
     }
 
-    val lowestSequenceNr = readLowestSequenceNr(persistenceId)
-    val highestSeqNr =
-      readHighestSequenceNr(persistenceId).map(_.min(toSequenceNr))(ExecutionContext.parasitic)
-
     val result =
-      for {
-        fromSeqNr <- lowestSequenceNr
-        toSeqNr <- highestSeqNr
-        // nothing to do (and no tombstone to write) when there are no events for the pid or the events up to
-        // toSequenceNr have already been deleted
-        _ <- if (toSeqNr <= 0 || toSeqNr < fromSeqNr) Future.unit else updateInBatches(fromSeqNr, toSeqNr)
-      } yield ()
+      readHighestSequenceNr(persistenceId).flatMap { highestSeqNr =>
+        val toSeqNr = math.min(highestSeqNr, toSequenceNr)
+        // When not resetting the sequence number, the highest item gets an expiry marker instead of an expiry, which
+        // keeps track of the highest sequence number after the events have expired. Time to Live does not remove an
+        // item with a marker. Below the highest, the later events keep track of it.
+        val markLastItem = !resetSequenceNumber && toSeqNr == highestSeqNr
+        // the highest is 0 when there are no events, or when all events have expired (check-expiry)
+        val updatedCount =
+          if (toSeqNr <= 0) Future.successful(0)
+          else updateInBatches(toSeqNr, markLastItem)
+        updatedCount.map { count =>
+          if (count == 0)
+            log.debug(
+              "No expiry of events to update for persistenceId [{}], to sequence nr [{}]",
+              persistenceId,
+              toSeqNr)
+        }
+      }
 
     result
       .recoverWith { case c: CompletionException =>
