@@ -140,7 +140,7 @@ lazy val multiPlugin = (project in file("multi-plugin"))
   .dependsOn(core % "test->compile")
   .enablePlugins(AutomateHeaderPlugin)
   .enablePlugins(ArtifactBomPlugin)
-  .enablePlugins(CiReleasePlugin)
+  .disablePlugins(CiReleasePlugin)
 
 lazy val docs = project
   .in(file("docs"))
