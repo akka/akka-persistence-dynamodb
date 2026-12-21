@@ -70,10 +70,11 @@ class EventsByPersistenceIdSpec
       ebpic.probe.expectNoMessage(30.millis) // no events
       instrumentation.probe.expectNoMessage(10.millis)
 
+      val ackProbe = testKit.createTestProbe[Done]()
       val events = (1 to 20)
         .map { i =>
           val payload = s"e-$i"
-          persister ! PersistWithAck(payload, system.ignoreRef)
+          persister ! PersistWithAck(payload, ackProbe.ref)
           i -> payload
         }
         .map { case (i, payload) =>
@@ -84,6 +85,8 @@ class EventsByPersistenceIdSpec
           // Discard the probe
           payload
         }
+      // WriteEventsCalled comes before the write. The acks come after it.
+      ackProbe.receiveMessages(events.size)
 
       val result1 =
         query.currentEventsByPersistenceIdTyped[String](pid.id, 0, Long.MaxValue).runWith(Sink.seq).futureValue
